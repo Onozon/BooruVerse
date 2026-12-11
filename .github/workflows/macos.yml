@@ -22,7 +22,7 @@ permissions:
 jobs:
   test:
     name: macOS (${{ matrix.revision }})
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -30,7 +30,8 @@ jobs:
         # A push marked [compare macos] runs the default comparison without manual dispatch.
         revision: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[compare macos]'))) && fromJSON('["before", "after"]') || fromJSON('["current"]') }}
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      # bv.icon uses refraction and specular settings from Icon Composer 2.
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
 
     steps:
       - name: Check out comparison test configuration
