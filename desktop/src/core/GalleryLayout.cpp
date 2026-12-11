@@ -35,43 +35,68 @@ GalleryLayoutResult buildGalleryLayout(const QVector<BooruPost> &posts, double i
     const int maxCols = compact ? 3 : 10;
     result.columns = columnCount(innerWidth, preferredTileWidth, maxCols);
     result.columnWidth = columnWidth(innerWidth, result.columns);
-    result.frames.resize(posts.size());
+    result.indexesByColumn.resize(result.columns);
+    result.columnHeights.fill(0.0, result.columns);
+    result.mode = mode;
+    extendGalleryLayout(result, posts);
+    return result;
+}
 
-    if (posts.isEmpty() || result.columns <= 0) {
-        result.contentHeight = 0;
-        return result;
-    }
+void extendGalleryLayout(GalleryLayoutResult &layout, const QVector<BooruPost> &posts) {
+    const int previousCount = int(layout.frames.size());
+    if (posts.size() <= previousCount)
+        return;
+    layout.frames.resize(posts.size());
 
-    if (mode == TilingMode::Columns) {
-        QVector<double> heights(result.columns, 0.0);
-        for (int i = 0; i < posts.size(); ++i) {
-            const double h = tileHeight(posts[i], result.columnWidth);
-            int col = 0;
-            for (int c = 1; c < result.columns; ++c) {
-                if (heights[c] < heights[col])
-                    col = c;
-            }
-            result.frames[i] = QRectF(col * (result.columnWidth + kSpacing), heights[col], result.columnWidth, h);
-            heights[col] += h + kSpacing;
+    if (layout.mode == TilingMode::Columns) {
+        auto &heights = layout.columnHeights;
+        for (int i = previousCount; i < posts.size(); ++i) {
+            const double h = tileHeight(posts[i], layout.columnWidth);
+            const int column = int(std::min_element(heights.cbegin(), heights.cend()) - heights.cbegin());
+            layout.frames[i] = QRectF(column * (layout.columnWidth + kSpacing), heights[column], layout.columnWidth, h);
+            heights[column] += h + kSpacing;
+            layout.indexesByColumn[column].append(i);
         }
-        result.contentHeight = *std::max_element(heights.begin(), heights.end());
-        return result;
+        layout.contentHeight = *std::max_element(heights.cbegin(), heights.cend());
+        return;
     }
 
-    double y = 0;
-    int i = 0;
+    // New posts can fill and resize the last partial adaptive row.
+    const int partialCount = previousCount % layout.columns;
+    int i = previousCount - partialCount;
+    double y = layout.contentHeight;
+    if (partialCount > 0) {
+        y = layout.frames[i].top();
+        for (int c = 0; c < partialCount; ++c)
+            layout.indexesByColumn[c].removeLast();
+    }
     while (i < posts.size()) {
-        const int rowCount = std::min(result.columns, int(posts.size() - i));
+        const int rowCount = std::min(layout.columns, int(posts.size() - i));
         double rowH = 0;
-        for (int c = 0; c < rowCount; ++c)
-            rowH = std::max(rowH, tileHeight(posts[i + c], result.columnWidth));
         for (int c = 0; c < rowCount; ++c) {
-            const double h = tileHeight(posts[i + c], result.columnWidth);
-            result.frames[i + c] = QRectF(c * (result.columnWidth + kSpacing), y, result.columnWidth, h);
+            const double h = tileHeight(posts[i + c], layout.columnWidth);
+            layout.frames[i + c] = QRectF(c * (layout.columnWidth + kSpacing), y, layout.columnWidth, h);
+            layout.indexesByColumn[c].append(i + c);
+            rowH = std::max(rowH, h);
         }
         y += rowH + kSpacing;
         i += rowCount;
     }
-    result.contentHeight = y;
+    layout.contentHeight = y;
+}
+
+QVector<int> GalleryLayoutResult::indexesInYRange(double top, double bottom) const {
+    if (bottom < top)
+        std::swap(top, bottom);
+
+    QVector<int> result;
+    for (const auto &column : indexesByColumn) {
+        auto item = std::lower_bound(column.cbegin(), column.cend(), top, [this](int index, double position) {
+            return frames[index].bottom() < position;
+        });
+        for (; item != column.cend() && frames[*item].top() <= bottom; ++item)
+            result.append(*item);
+    }
+    std::sort(result.begin(), result.end());
     return result;
 }

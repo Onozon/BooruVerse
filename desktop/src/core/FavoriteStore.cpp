@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -136,15 +137,29 @@ void FavoriteStore::addMany(const QVector<BooruPost> &posts, const QString &fold
 }
 
 void FavoriteStore::updateSnapshot(const BooruPost &post) {
+    updateSnapshots({post});
+}
+
+void FavoriteStore::updateSnapshots(const QVector<BooruPost> &posts) {
+    if (posts.isEmpty())
+        return;
+    QHash<QString, BooruPost> updated;
+    for (const auto &post : posts)
+        updated.insert(post.globalId(), post);
+
+    bool didChange = false;
     for (BooruPost &item : m_posts) {
-        if (item.globalId() != post.globalId())
+        const auto post = updated.constFind(item.globalId());
+        if (post == updated.cend())
             continue;
         const QString folder = item.folderId;
-        item = post;
+        item = post.value();
         item.folderId = folder;
+        didChange = true;
+    }
+    if (didChange) {
         save();
         emit changed();
-        return;
     }
 }
 

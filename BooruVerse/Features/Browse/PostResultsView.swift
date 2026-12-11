@@ -20,7 +20,6 @@ struct PostResultsView: View {
 
     @Environment(GalleryCoordinator.self) private var gallery
     @Environment(PeekCoordinator.self) private var peek
-    @Environment(ServerStore.self) private var serverStore
     @Environment(AppSettingsStore.self) private var settings
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
@@ -28,8 +27,8 @@ struct PostResultsView: View {
     @State private var suppressGridScroll = false
     @State private var widthUpdateToken = 0
     @State private var didRestoreScroll = false
-    /// Indices of cells currently reported visible; used to pick the topmost anchor.
-    @State private var visiblePostIndices: [String: Int] = [:]
+    /// IDs of cells currently reported visible, independent of their position in the feed.
+    @State private var visiblePostIDs: Set<String> = []
     @State private var freezeVisibilityTracking = false
     @State private var pinchBaseExtent: CGFloat?
     @State private var liveExtentOverride: CGFloat?
@@ -54,7 +53,7 @@ struct PostResultsView: View {
         let _ = settings.revision
 
         VStack(spacing: 0) {
-            if let errorMessage = model.errorMessage {
+            if let errorMessage = model.errorMessage, !model.posts.isEmpty {
                 Label(errorMessage, appIcon: AppIcon.error)
                     .font(.subheadline)
                     .foregroundStyle(.orange)
@@ -138,7 +137,7 @@ struct PostResultsView: View {
 
     @ViewBuilder
     private var postsScrollArea: some View {
-        if model.isLoading && model.posts.isEmpty {
+        if model.isLoading {
             ProgressView(loadingTitle)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -168,6 +167,10 @@ struct PostResultsView: View {
                                     ProgressView()
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 16)
+                                } else if model.needsMorePostsAction {
+                                    loadMoreButton
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 16)
                                 }
                             }
                         }
@@ -193,7 +196,7 @@ struct PostResultsView: View {
                         // After closing the viewer, snap the grid to the last viewed post.
                         guard wasPresented, !isPresented else { return }
                         if let returnID = gallery.consumeReturnPostID(),
-                           model.posts.contains(where: { $0.globalID == returnID }) {
+                           model.index(ofPostID: returnID) != nil {
                             onVisiblePostChange?(returnID)
                             scrollRequest = returnID
                         }
@@ -246,7 +249,7 @@ struct PostResultsView: View {
     private func restoreScrollIfNeeded() {
         guard !didRestoreScroll else { return }
         guard let restoredScrollPostID else { return }
-        guard model.posts.contains(where: { $0.globalID == restoredScrollPostID }) else { return }
+        guard model.index(ofPostID: restoredScrollPostID) != nil else { return }
         didRestoreScroll = true
         scrollRequest = restoredScrollPostID
     }
@@ -254,17 +257,17 @@ struct PostResultsView: View {
     private func handleCompactLayoutChange(isCompact: Bool) {
         // Capture the topmost visible post BEFORE freezing — appear storms during
         // LazyVStack rebuild otherwise rewrite the anchor to near the list end.
-        let leadingVisibleID = visiblePostIndices.min(by: { $0.value < $1.value })?.key
+        let leadingVisibleID = leadingVisiblePostID()
         let baseID = leadingVisibleID ?? restoredScrollPostID
 
         freezeVisibilityTracking = true
         suppressGridScroll = true
-        visiblePostIndices.removeAll()
+        visiblePostIDs.removeAll()
         widthUpdateToken += 1
         let token = widthUpdateToken
 
         let targetID: String?
-        if isCompact, let baseID, let idx = model.posts.firstIndex(where: { $0.globalID == baseID }) {
+        if isCompact, let baseID, let idx = model.index(ofPostID: baseID) {
             // Compact chrome covers more of the top — nudge a few posts forward so the
             // previously visible row stays in the open viewport.
             let nudged = min(idx + 5, max(model.posts.count - 1, 0))
@@ -334,9 +337,8 @@ struct PostResultsView: View {
             )
         case .columns:
             columnsGallery(
-                contentWidth: contentWidth,
-                preferredTileWidth: preferredWidth,
-                maxColumns: maxColumns,
+                columnCount: columnCount,
+                columnWidth: columnWidth,
                 upgradesToViewer: upgradesToViewer
             )
         }
@@ -361,24 +363,19 @@ struct PostResultsView: View {
     }
 
     private func columnsGallery(
-        contentWidth: CGFloat,
-        preferredTileWidth: CGFloat,
-        maxColumns: Int,
+        columnCount: Int,
+        columnWidth: CGFloat,
         upgradesToViewer: Bool
     ) -> some View {
         ColumnsMasonryGallery(
             posts: model.posts,
-            listGeneration: model.listGeneration,
-            contentWidth: contentWidth,
-            preferredTileWidth: preferredTileWidth,
-            maxColumns: maxColumns,
-            borderSignature: serverStore.enabledCount,
+            postsRevision: model.postsRevision,
+            columnCount: columnCount,
+            columnWidth: columnWidth,
             upgradesToViewer: upgradesToViewer,
-            borderColorProvider: { post in borderColor(for: post) },
             onTap: { openGallery(post: $0) },
             onLongPress: { openPeek(for: $0) },
             onSelectToggle: { SelectionStore.shared.toggle($0) },
-            selectionRevision: SelectionStore.shared.count,
             onAppearPost: { handlePostAppear(for: $0) },
             onDisappearPost: { handlePostDisappear(for: $0) }
         )
@@ -394,7 +391,6 @@ struct PostResultsView: View {
         PostThumbnailCell(
             post: post,
             tileWidth: tileWidth,
-            borderColor: borderColor(for: post),
             upgradesToViewer: upgradesToViewer,
             onTap: { openGallery(post: post) },
             onLongPress: { openPeek(for: post) },
@@ -409,27 +405,21 @@ struct PostResultsView: View {
         }
     }
 
-    /// Per-server border color, shown only when 2+ servers are enabled.
-    private func borderColor(for post: BooruPost) -> Color? {
-        guard serverStore.enabledCount >= 2 else { return nil }
-        return serverStore.color(for: post.serverID)
-    }
-
     private func handlePostAppear(for post: BooruPost) {
         guard isActive else { return }
-        guard let index = model.posts.firstIndex(where: { $0.globalID == post.globalID }) else { return }
+        guard let index = model.index(ofPostID: post.globalID) else { return }
 
         if !freezeVisibilityTracking {
-            visiblePostIndices[post.globalID] = index
-            if let leading = visiblePostIndices.min(by: { $0.value < $1.value })?.key {
-                onVisiblePostChange?(leading)
+            visiblePostIDs.insert(post.globalID)
+            if let onVisiblePostChange, let leading = leadingVisiblePostID() {
+                onVisiblePostChange(leading)
             }
         }
 
         if index % BrowseViewModel.pageSize == 0 {
             model.setVisiblePage(model.pageNumber(forPostAt: index))
         }
-        if index >= model.posts.count - 8 {
+        if index >= model.posts.count - 8, model.hasMorePages, !model.needsMorePostsAction {
             Task { await model.loadMorePosts() }
         }
     }
@@ -437,14 +427,23 @@ struct PostResultsView: View {
     private func handlePostDisappear(for post: BooruPost) {
         guard isActive else { return }
         guard !freezeVisibilityTracking else { return }
-        visiblePostIndices.removeValue(forKey: post.globalID)
-        if let leading = visiblePostIndices.min(by: { $0.value < $1.value })?.key {
-            onVisiblePostChange?(leading)
+        visiblePostIDs.remove(post.globalID)
+        if let onVisiblePostChange, let leading = leadingVisiblePostID() {
+            onVisiblePostChange(leading)
         }
     }
 
+    private func leadingVisiblePostID() -> String? {
+        var leading: (id: String, index: Int)?
+        for id in visiblePostIDs {
+            guard let index = model.index(ofPostID: id), index < (leading?.index ?? Int.max) else { continue }
+            leading = (id, index)
+        }
+        return leading?.id
+    }
+
     private func scrollToPost(_ postID: String, using proxy: ScrollViewProxy) {
-        guard model.posts.contains(where: { $0.globalID == postID }) else { return }
+        guard model.index(ofPostID: postID) != nil else { return }
 
         Task { @MainActor in
             // Wait out resize suppression (compact↔regular) so we don't no-op the restore.
@@ -453,7 +452,7 @@ struct PostResultsView: View {
             }
             await Task.yield()
             try? await Task.sleep(for: .milliseconds(16))
-            guard model.posts.contains(where: { $0.globalID == postID }) else { return }
+            guard model.index(ofPostID: postID) != nil else { return }
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
@@ -469,15 +468,29 @@ struct PostResultsView: View {
 
     @ViewBuilder
     private var emptyResults: some View {
-        if let errorMessage = model.errorMessage {
+        if model.isLoadingMore {
+            ProgressView(loadingTitle)
+        } else if let errorMessage = model.errorMessage {
             ContentUnavailableView {
                 Label("Couldn't Load Posts", appIcon: AppIcon.error)
             } description: {
                 Text(errorMessage)
             } actions: {
-                Button("Retry") {
-                    Task { await model.refreshPosts() }
+                if model.needsMorePostsAction {
+                    loadMoreButton
+                } else {
+                    Button("Retry") {
+                        Task { await model.refreshPosts() }
+                    }
                 }
+            }
+        } else if model.needsMorePostsAction {
+            ContentUnavailableView {
+                Label(emptyStateTitle, systemImage: emptyStateIcon)
+            } description: {
+                Text(emptyStateDescription)
+            } actions: {
+                loadMoreButton
             }
         } else {
             ContentUnavailableView {
@@ -490,6 +503,12 @@ struct PostResultsView: View {
             } description: {
                 Text(emptyStateDescription)
             }
+        }
+    }
+
+    private var loadMoreButton: some View {
+        Button(model.errorMessage == nil ? "Load More" : "Retry") {
+            Task { await model.loadMorePosts() }
         }
     }
 
@@ -510,18 +529,14 @@ struct PostResultsView: View {
         peek.dismiss()
         keyboardPostID = post.globalID
         onVisiblePostChange?(post.globalID)
-        if !post.isVideo {
-            RemoteImageLoaderBridge.prefetch(post.viewerURL, priority: .high, maxPixelSize: nil)
-        }
         withAnimation(.easeInOut(duration: 0.25)) {
             gallery.open(model: model, postID: post.globalID)
         }
     }
 
     private func openPeek(for post: BooruPost) {
-        guard let index = model.posts.firstIndex(where: { $0.globalID == post.globalID }) else { return }
         keyboardPostID = post.globalID
-        peek.open(model: model, at: index)
+        peek.open(model: model, postID: post.globalID)
     }
 
     private func handleGridKeyPress(_ press: KeyPress) -> KeyPress.Result {
@@ -556,24 +571,24 @@ struct PostResultsView: View {
 
     private func keyboardPost() -> BooruPost? {
         if let id = keyboardPostID,
-           let post = model.posts.first(where: { $0.globalID == id }) {
-            return post
+           let index = model.index(ofPostID: id) {
+            return model.posts[index]
         }
-        if let leading = visiblePostIndices.min(by: { $0.value < $1.value })?.key,
-           let post = model.posts.first(where: { $0.globalID == leading }) {
-            keyboardPostID = post.globalID
-            return post
+        if let leading = leadingVisiblePostID(), let index = model.index(ofPostID: leading) {
+            keyboardPostID = leading
+            return model.posts[index]
         }
         return model.posts.first
     }
 
     private func moveKeyboardCursor(by delta: Int) {
-        guard !model.posts.isEmpty else { return }
+        let posts = model.posts
+        guard !posts.isEmpty else { return }
         let current = keyboardPost().flatMap { post in
-            model.posts.firstIndex(where: { $0.globalID == post.globalID })
+            model.index(ofPostID: post.globalID)
         } ?? 0
-        let next = min(max(0, current + delta), model.posts.count - 1)
-        let post = model.posts[next]
+        let next = min(max(0, current + delta), posts.count - 1)
+        let post = posts[next]
         keyboardPostID = post.globalID
         scrollRequest = post.globalID
         onVisiblePostChange?(post.globalID)
@@ -596,33 +611,35 @@ struct PostResultsView: View {
     }
 
     private func selectVisiblePosts() {
-        let visibleIDs = Set(visiblePostIndices.keys)
-        guard !visibleIDs.isEmpty else {
+        let visibleIndices = visiblePostIDs.compactMap { model.index(ofPostID: $0) }.sorted()
+        guard !visibleIndices.isEmpty else {
             if let post = keyboardPost() {
                 SelectionStore.shared.select(post)
             }
             return
         }
-        let targets = model.posts.filter { visibleIDs.contains($0.globalID) }
-        for post in targets {
-            SelectionStore.shared.select(post)
-        }
+        let posts = model.posts
+        SelectionStore.shared.select(visibleIndices.map { posts[$0] })
     }
 }
 
 private struct PostThumbnailCell: View {
     let post: BooruPost
     var tileWidth: CGFloat?
-    var borderColor: Color?
     var upgradesToViewer = false
     let onTap: () -> Void
     let onLongPress: () -> Void
     let onSelectToggle: () -> Void
 
     @Environment(SelectionStore.self) private var selection
+    @Environment(ServerStore.self) private var serverStore
 
     private var isSelected: Bool { selection.contains(post) }
     private var showsCheckbox: Bool { selection.showsCheckboxes }
+    private var borderColor: Color? {
+        guard serverStore.enabledCount >= 2 else { return nil }
+        return serverStore.color(for: post.serverID)
+    }
 
     var body: some View {
         Group {
@@ -685,42 +702,26 @@ private struct PostThumbnailCell: View {
 /// the post list identity and width bucket are unchanged — critical on wide Mac windows.
 private struct ColumnsMasonryGallery: View, Equatable {
     let posts: [BooruPost]
-    let listGeneration: Int
-    let contentWidth: CGFloat
-    let preferredTileWidth: CGFloat
-    let maxColumns: Int
-    /// Invalidates the equatable cache when multi-server borders appear/disappear.
-    let borderSignature: Int
+    let postsRevision: Int
+    let columnCount: Int
+    let columnWidth: CGFloat
     var upgradesToViewer = false
-    let borderColorProvider: (BooruPost) -> Color?
     let onTap: (BooruPost) -> Void
     let onLongPress: (BooruPost) -> Void
     let onSelectToggle: (BooruPost) -> Void
-    /// Invalidates Equatable cache when selection changes (checkbox / border).
-    let selectionRevision: Int
     let onAppearPost: (BooruPost) -> Void
     let onDisappearPost: (BooruPost) -> Void
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.listGeneration == rhs.listGeneration
+        lhs.postsRevision == rhs.postsRevision
             && lhs.posts.count == rhs.posts.count
             && lhs.posts.last?.globalID == rhs.posts.last?.globalID
-            && lhs.borderSignature == rhs.borderSignature
             && lhs.upgradesToViewer == rhs.upgradesToViewer
-            && lhs.selectionRevision == rhs.selectionRevision
-            && Int(lhs.contentWidth * 2) == Int(rhs.contentWidth * 2)
-            && Int(lhs.preferredTileWidth * 2) == Int(rhs.preferredTileWidth * 2)
-            && lhs.maxColumns == rhs.maxColumns
+            && lhs.columnCount == rhs.columnCount
+            && lhs.columnWidth == rhs.columnWidth
     }
 
     var body: some View {
-        let layoutWidth = max(contentWidth, 1)
-        let columnCount = GalleryLayoutEngine.columnCount(
-            for: layoutWidth,
-            preferredTileWidth: preferredTileWidth,
-            maxColumns: maxColumns
-        )
-        let columnWidth = GalleryLayoutEngine.columnWidth(for: layoutWidth, columnCount: columnCount)
         let gridWidth = GalleryLayoutEngine.gridWidth(columnCount: columnCount, columnWidth: columnWidth)
         let columns = GalleryLayoutEngine.masonryColumns(
             posts: posts,
@@ -735,7 +736,6 @@ private struct ColumnsMasonryGallery: View, Equatable {
                         PostThumbnailCell(
                             post: item.post,
                             tileWidth: columnWidth,
-                            borderColor: borderColorProvider(item.post),
                             upgradesToViewer: upgradesToViewer,
                             onTap: { onTap(item.post) },
                             onLongPress: { onLongPress(item.post) },

@@ -8,6 +8,8 @@
 #include "core/SelectionStore.h"
 
 #include <QObject>
+#include <QHash>
+#include <QQueue>
 #include <QStringList>
 #include <QVariantList>
 #include <QVector>
@@ -251,6 +253,8 @@ private:
     void reloadFeed();
     void reloadBrowse();
     void reloadFavorites();
+    void showFavoriteSnapshots();
+    void pumpFavoriteRefresh();
     void reloadPools();
     void handlePage(FeedAggregator *source, const QVector<BooruPost> &posts, const QString &error);
     void showPosts(const QVector<BooruPost> &posts, bool append);
@@ -297,6 +301,11 @@ private:
     QString m_addHost;
     QString m_addStatus;
     QString m_favoriteFolderId;
+    QString m_refreshFolderId;
+    QQueue<BooruPost> m_favoriteRefreshQueue;
+    QVector<BooruPost> m_favoriteRefreshResults;
+    QHash<QString, qint64> m_recentFavoriteRefreshes;
+    int m_favoriteRequestsInFlight = 0;
     QVector<BooruPost> m_currentPosts;
     QVector<BooruPost> m_pendingFavorites;
     Session m_sessions[4];

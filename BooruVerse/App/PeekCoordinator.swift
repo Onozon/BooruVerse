@@ -4,22 +4,21 @@ import SwiftUI
 @Observable
 final class PeekCoordinator {
     private(set) var model: BrowseViewModel?
-    private(set) var postIndex: Int?
+    private var postID: String?
 
     var isPresented: Bool {
-        guard let model, let postIndex else { return false }
-        return model.posts.indices.contains(postIndex)
+        activePost != nil
     }
 
-    func open(model: BrowseViewModel, at index: Int) {
-        guard model.posts.indices.contains(index) else { return }
+    func open(model: BrowseViewModel, postID: String) {
+        guard model.index(ofPostID: postID) != nil else { return }
         self.model = model
-        postIndex = index
+        self.postID = postID
     }
 
     func dismiss() {
         model = nil
-        postIndex = nil
+        postID = nil
     }
 
     func isOpen(for model: BrowseViewModel) -> Bool {
@@ -27,7 +26,7 @@ final class PeekCoordinator {
     }
 
     var activePost: BooruPost? {
-        guard let model, let postIndex, model.posts.indices.contains(postIndex) else { return nil }
-        return model.posts[postIndex]
+        guard let model, let postID, let index = model.index(ofPostID: postID) else { return nil }
+        return model.posts[index]
     }
 }

@@ -45,10 +45,8 @@ final class PostFeedAggregator {
         guard !active.isEmpty else { return [] }
 
         let limit = perServerLimit
-        // A `nil` result means that server failed (e.g. auth/network); it is dropped from this
-        // page and retired for the session so one bad server can't break the whole feed.
+        // Failed servers keep their cursor so a later request can retry the same page.
         var fetched: [Int: [BooruPost]] = [:]
-        var failureCount = 0
 
         try await withThrowingTaskGroup(of: (Int, [BooruPost]?).self) { group in
             for (index, cursor) in active {
@@ -67,25 +65,16 @@ final class PostFeedAggregator {
                 }
             }
             for try await (index, posts) in group {
-                if let posts {
-                    fetched[index] = posts
-                } else {
-                    failureCount += 1
-                }
+                fetched[index] = posts
             }
         }
 
-        for (index, _) in active {
-            if let count = fetched[index]?.count {
-                cursors[index].nextPage += 1
-                cursors[index].hasMore = count >= limit
-            } else {
-                cursors[index].hasMore = false
-            }
-        }
+        try Task.checkCancellation()
+        guard !fetched.isEmpty else { throw PostFeedAggregatorError.allServersFailed }
 
-        if fetched.isEmpty, failureCount > 0 {
-            throw PostFeedAggregatorError.allServersFailed
+        for (index, posts) in fetched {
+            cursors[index].nextPage += 1
+            cursors[index].hasMore = posts.count >= limit
         }
 
         // Round-robin interleave, preserving original server order.

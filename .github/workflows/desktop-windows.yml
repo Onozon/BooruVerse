@@ -50,6 +50,9 @@ jobs:
       - name: Build
         run: cmake --build desktop/build -j
 
+      - name: Test layout
+        run: ctest --test-dir desktop/build --output-on-failure
+
       - name: Deploy Qt runtime
         run: |
           $exe = "desktop/build/BooruVerse.exe"

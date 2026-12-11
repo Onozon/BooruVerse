@@ -8,8 +8,11 @@ import AppKit
 #endif
 
 /// Decodes GIF / animated WebP / APNG into timed frames. Single-frame files are stills.
-enum AnimatedImageDecoder {
-    struct Decoded {
+nonisolated enum AnimatedImageDecoder {
+    private static let maxFrames = 240
+    private static let frameBudget = 32 * 1_024 * 1_024
+
+    struct Decoded: Sendable {
         var frames: [CGImage]
         var durations: [Double]
         var still: PlatformImage?
@@ -17,8 +20,28 @@ enum AnimatedImageDecoder {
         var isAnimated: Bool { frames.count > 1 }
     }
 
+    static func load(from url: URL) async throws -> Decoded? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 45
+        for (header, value) in RemoteMediaFiles.httpHeaders(for: url) {
+            request.setValue(value, forHTTPHeaderField: header)
+        }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
+            return nil
+        }
+        try Task.checkCancellation()
+        let decodeTask = Task.detached(priority: .userInitiated) { decode(data) }
+        return await withTaskCancellationHandler {
+            await decodeTask.value
+        } onCancel: {
+            decodeTask.cancel()
+        }
+    }
+
     static func decode(_ data: Data) -> Decoded? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else { return nil }
         let count = CGImageSourceGetCount(source)
         guard count > 0 else { return nil }
 
@@ -27,15 +50,31 @@ enum AnimatedImageDecoder {
             return Decoded(frames: [], durations: [], still: image)
         }
 
+        let frameStep = (count - 1) / maxFrames + 1
+        let retainedCount = (count - 1) / frameStep + 1
+        // Budget for high bit depth and row padding. Skipped frames still contribute to the timing.
+        let pixelLimit = min(1_600, Int(sqrt(Double(frameBudget / retainedCount / 16))))
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixelLimit,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
         var frames: [CGImage] = []
         var durations: [Double] = []
-        frames.reserveCapacity(count)
-        durations.reserveCapacity(count)
+        frames.reserveCapacity(retainedCount)
+        durations.reserveCapacity(retainedCount)
 
         for index in 0..<count {
-            guard let frame = CGImageSourceCreateImageAtIndex(source, index, nil) else { continue }
-            frames.append(frame)
-            durations.append(frameDuration(source: source, index: index))
+            guard !Task.isCancelled else { return nil }
+            let duration = frameDuration(source: source, index: index)
+            if index.isMultiple(of: frameStep),
+               let frame = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) {
+                frames.append(frame)
+                durations.append(duration)
+            } else if let last = durations.indices.last {
+                durations[last] += duration
+            }
         }
 
         guard frames.count > 1 else {
@@ -47,7 +86,8 @@ enum AnimatedImageDecoder {
     }
 
     private static func stillImage(from source: CGImageSource, index: Int) -> PlatformImage? {
-        guard let cg = CGImageSourceCreateImageAtIndex(source, index, nil) else { return nil }
+        let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        guard let cg = CGImageSourceCreateImageAtIndex(source, index, options) else { return nil }
         return platformImage(from: cg)
     }
 
@@ -137,7 +177,7 @@ struct AnimatedOrStillRemoteImage: View {
                     .tint(.white)
             }
         }
-        .task(id: url.absoluteString) {
+        .task(id: "\(url.absoluteString)|\(isActive)") {
             await load()
         }
     }
@@ -151,26 +191,16 @@ struct AnimatedOrStillRemoteImage: View {
             for: previewURL,
             maxPixelSize: RemoteImageLoaderDefaults.thumbnailPixelSize
            ) {
+            guard !Task.isCancelled else { return }
             preview = cached
         }
-
-        var request = URLRequest(url: url)
-        request.setValue("BooruVerse/1.0", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 45
-
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
-                failed = decoded == nil && preview == nil
-                return
-            }
-            guard let result = AnimatedImageDecoder.decode(data) else {
-                failed = preview == nil
-                return
-            }
+        guard isActive, !Task.isCancelled else { return }
+        let result = try? await AnimatedImageDecoder.load(from: url)
+        guard !Task.isCancelled else { return }
+        if let result {
             decoded = result
             onLoaded?()
-        } catch {
+        } else {
             failed = preview == nil
         }
     }

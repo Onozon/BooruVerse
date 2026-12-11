@@ -14,7 +14,6 @@ final class MacGallerySession {
     var isMuted = true
     var onToggleChrome: (() -> Void)?
     var onZoomChanged: ((Bool) -> Void)?
-    var onImageLoaded: ((String) -> Void)?
     var onFullImageProgress: ((String, Double?) -> Void)?
 
     init(selectedPostID: String) {
@@ -38,7 +37,6 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
     var onKeyboardMove: ((Int) -> Void)?
     var onToggleChrome: (() -> Void)?
     var onZoomChanged: ((Bool) -> Void)?
-    var onImageLoaded: ((String) -> Void)?
     var onFullImageProgress: ((String, Double?) -> Void)?
     @ViewBuilder var pageContent: (BooruPost, @escaping (NSEvent) -> Bool) -> Page
 
@@ -68,7 +66,6 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
             onKeyboardMove: onKeyboardMove,
             onToggleChrome: onToggleChrome,
             onZoomChanged: onZoomChanged,
-            onImageLoaded: onImageLoaded,
             onFullImageProgress: onFullImageProgress,
             isZoomed: isZoomed,
             autoLoadFullQuality: autoLoadFullQuality,
@@ -95,7 +92,6 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
             onKeyboardMove: onKeyboardMove,
             onToggleChrome: onToggleChrome,
             onZoomChanged: onZoomChanged,
-            onImageLoaded: onImageLoaded,
             onFullImageProgress: onFullImageProgress,
             isZoomed: isZoomed,
             autoLoadFullQuality: autoLoadFullQuality,
@@ -132,6 +128,7 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
         var isZoomed = false
         let session: MacGallerySession
         private var posts: [BooruPost] = []
+        private var postIndices: [String: Int] = [:]
         private var controllers: [String: NSHostingController<AnyView>] = [:]
         private var isApplyingSelection = false
         private var isLiveTransition = false
@@ -160,7 +157,6 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
             onKeyboardMove: ((Int) -> Void)?,
             onToggleChrome: (() -> Void)?,
             onZoomChanged: ((Bool) -> Void)?,
-            onImageLoaded: ((String) -> Void)?,
             onFullImageProgress: ((String, Double?) -> Void)?,
             isZoomed: Bool,
             autoLoadFullQuality: Bool,
@@ -175,7 +171,6 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
             session.isMuted = isMuted
             session.onToggleChrome = onToggleChrome
             session.onZoomChanged = onZoomChanged
-            session.onImageLoaded = onImageLoaded
             session.onFullImageProgress = onFullImageProgress
         }
 
@@ -292,16 +287,15 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
 
             let ids = posts.map(\.globalID)
             if lastPostIDs != ids {
-                let valid = Set(ids)
-                controllers = controllers.filter { valid.contains($0.key) }
-                pageController.arrangedObjects = ids
+                postIndices = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, $0.offset) })
                 lastPostIDs = ids
+                pageController.arrangedObjects = ids
             }
 
             let selectionChanged = lastSelectedID != selectedPostID
             lastSelectedID = selectedPostID
 
-            guard let index = posts.firstIndex(where: { $0.globalID == selectedPostID }) else { return }
+            guard let index = postIndices[selectedPostID] else { return }
 
             // Only rewrite hosting trees on first layout (or explicit force). Selection /
             // zoom / progress updates flow through `MacGallerySession` instead.
@@ -324,6 +318,18 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
 
             if selectionChanged || forceContentRefresh {
                 syncSelectedViewFrame()
+            }
+            pruneControllers(around: index)
+        }
+
+        private func pruneControllers(around index: Int) {
+            guard !isLiveTransition, posts.indices.contains(index) else { return }
+            let neighbors = max(0, index - 1)...min(posts.count - 1, index + 1)
+            let retainedIDs = Set(neighbors.map { lastPostIDs[$0] })
+            let evictedIDs = controllers.keys.filter { !retainedIDs.contains($0) }
+            for id in evictedIDs {
+                // AppKit may still hold the controller after the transition. Release its view state as well.
+                controllers.removeValue(forKey: id)?.rootView = AnyView(Color.black)
             }
         }
 
@@ -379,10 +385,9 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
                 return cached
             }
 
-            let post = posts.first(where: { $0.globalID == identifier })
             let root: AnyView
-            if let post {
-                root = wrappedPage(for: post)
+            if let index = postIndices[identifier] {
+                root = wrappedPage(for: posts[index])
             } else {
                 root = AnyView(Color.black.environment(session))
             }
@@ -401,6 +406,13 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
             prepare viewController: NSViewController,
             with object: Any?
         ) {
+            if let id = object as? String,
+               let index = postIndices[id],
+               let hosting = viewController as? NSHostingController<AnyView>,
+               controllers[id] !== hosting {
+                hosting.rootView = wrappedPage(for: posts[index])
+                controllers[id] = hosting
+            }
             viewController.view.frame = pageController.view.bounds
             viewController.view.autoresizingMask = [.width, .height]
         }
@@ -429,6 +441,7 @@ struct MacGalleryPager<Page: View>: NSViewControllerRepresentable {
                 selectedPostID.wrappedValue = id
             }
             flushPendingApply()
+            pruneControllers(around: pageController.selectedIndex)
         }
 
         private func flushPendingApply() {

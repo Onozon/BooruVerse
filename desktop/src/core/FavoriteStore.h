@@ -16,6 +16,7 @@ public:
     void addToFolder(const BooruPost &post, const QString &folderId);
     void addMany(const QVector<BooruPost> &posts, const QString &folderId);
     void updateSnapshot(const BooruPost &post);
+    void updateSnapshots(const QVector<BooruPost> &posts);
     QVector<BooruPost> posts() const;
     QVector<BooruPost> postsInFolder(const QString &folderId) const;
 

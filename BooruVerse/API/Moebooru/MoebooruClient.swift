@@ -174,6 +174,7 @@ nonisolated struct MoebooruClient: BooruBrowsing, BooruPools, BooruPopular {
         var results: [BooruTag] = []
 
         for chunkStart in stride(from: 0, to: missing.count, by: concurrency) {
+            guard !Task.isCancelled else { break }
             let chunk = Array(missing[chunkStart..<min(chunkStart + concurrency, missing.count)])
             let batch = await withTaskGroup(of: BooruTag?.self) { group in
                 for name in chunk {

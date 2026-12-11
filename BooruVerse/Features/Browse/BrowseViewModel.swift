@@ -27,12 +27,40 @@ final class BrowseViewModel {
 
     var tagQuery = TagQuery()
     /// Everything fetched from the servers, before the rating filter is applied.
-    private(set) var allPosts: [BooruPost] = []
-    /// Posts actually shown, honoring the global rating filter. Recomputes when the setting changes.
-    var posts: [BooruPost] {
+    @ObservationIgnored private var allPosts: [BooruPost] = []
+    @ObservationIgnored private var visiblePosts: VisiblePosts?
+    private(set) var postsRevision = 0
+
+    private struct VisiblePosts {
+        let revision: Int
+        let filter: RatingFilter
+        let posts: [BooruPost]
+        let indices: [String: Int]
+    }
+
+    /// Posts actually shown, honoring the global rating filter.
+    var posts: [BooruPost] { visiblePostSnapshot().posts }
+
+    func index(ofPostID id: String) -> Int? {
+        visiblePostSnapshot().indices[id]
+    }
+
+    private func visiblePostSnapshot() -> VisiblePosts {
+        let revision = postsRevision
         let filter = AppSettingsStore.shared.ratingFilter
-        guard filter != .all else { return allPosts }
-        return allPosts.filter { filter.allows($0.rating) }
+        if let visiblePosts, visiblePosts.revision == revision, visiblePosts.filter == filter {
+            return visiblePosts
+        }
+
+        let posts = filter == .all ? allPosts : allPosts.filter { filter.allows($0.rating) }
+        var indices: [String: Int] = [:]
+        indices.reserveCapacity(posts.count)
+        for (index, post) in posts.enumerated() {
+            indices[post.globalID] = index
+        }
+        let snapshot = VisiblePosts(revision: revision, filter: filter, posts: posts, indices: indices)
+        visiblePosts = snapshot
+        return snapshot
     }
     /// Tag sidebar state — separate observable so resolve/refresh does not redraw the grid.
     @ObservationIgnored
@@ -45,6 +73,7 @@ final class BrowseViewModel {
     private(set) var loadedThroughPage = 0
     private(set) var hasMorePages = true
     private(set) var isLoadingMore = false
+    private(set) var needsMorePostsAction = false
 
     var isLoading = false
     var isSearchingSuggestions = false
@@ -53,6 +82,7 @@ final class BrowseViewModel {
     var randomLoadError: String?
 
     private var postsLoadGeneration = 0
+    @ObservationIgnored private var postsLoadTask: Task<Void, Never>?
     private(set) var listGeneration = 0
 
     // Compatibility shims for call sites that still read tag chrome via the VM.
@@ -103,10 +133,16 @@ final class BrowseViewModel {
         self.init(servers: [site], mode: mode, poolID: poolID)
     }
 
-    func loadTagCache() {
-        for server in servers {
-            TagIndexStore.shared.loadCache(siteID: server.siteID)
+    private func loadTagCache() async {
+        await withTaskGroup(of: Void.self) { group in
+            for server in servers {
+                let siteID = server.siteID
+                group.addTask {
+                    await TagIndexStore.shared.loadCache(siteID: siteID)
+                }
+            }
         }
+        guard !Task.isCancelled else { return }
         tagChrome.bumpTagIndexRevision()
     }
 
@@ -114,9 +150,9 @@ final class BrowseViewModel {
     /// Safe to call from `.task` on tab switches: a cancelled first load does not stick
     /// forever (iPad `TabView` tears down Browse while the request is in flight).
     func bootstrapIfNeeded() async {
-        loadTagCache()
-        guard !isLoading else { return }
         guard !hasBootstrapped else { return }
+        await loadTagCache()
+        guard !Task.isCancelled, !hasBootstrapped else { return }
 
         switch mode {
         case .browse, .pool, .popular:
@@ -124,13 +160,9 @@ final class BrowseViewModel {
         case .favorites:
             await loadFavorites()
         }
-
-        if Task.isCancelled {
-            isLoading = false
-            isLoadingMore = false
-            return
+        if !Task.isCancelled {
+            hasBootstrapped = true
         }
-        hasBootstrapped = true
     }
 
     /// Picks a random enabled backend on-device, then asks that site for one random post.
@@ -253,21 +285,7 @@ final class BrowseViewModel {
 
     func loadMorePosts() async {
         guard hasMorePages, !isLoading, !isLoadingMore else { return }
-
-        switch mode {
-        case .browse:
-            await fetchBrowsePage(append: true)
-        case .favorites:
-            await fetchFavoritesPage(append: true)
-        case .pool:
-            await fetchPoolPage(append: true)
-        case .popular:
-            if feedChannel == .personal {
-                await fetchPersonalPage(append: true)
-            } else {
-                await fetchPopularPage(append: true)
-            }
-        }
+        await loadPageBatch(isInitial: false)
     }
 
     func setPopularPeriod(_ period: PopularPeriod) async {
@@ -295,7 +313,7 @@ final class BrowseViewModel {
     }
 
     func loadMorePostsIfNeeded(nearPostID globalID: String) async {
-        guard let index = posts.firstIndex(where: { $0.globalID == globalID }) else { return }
+        guard let index = index(ofPostID: globalID) else { return }
         guard index >= posts.count - 8 else { return }
         await loadMorePosts()
     }
@@ -343,216 +361,187 @@ final class BrowseViewModel {
     }
 
     private func resetAndLoadFirstPage() async {
+        guard !Task.isCancelled else { return }
+        postsLoadTask?.cancel()
         postsLoadGeneration += 1
         listGeneration += 1
+        isLoading = false
+        isLoadingMore = false
         loadedThroughPage = 0
         hasMorePages = true
         visiblePage = 1
         allPosts = []
+        visiblePosts = nil
+        postsRevision += 1
         loadedPostIDs = []
         pageTagsResolveTask?.cancel()
-        errorMessage = nil
-
-        switch mode {
-        case .browse:
-            browseAggregator = PostFeedAggregator(clients: servers, perServerLimit: Self.perServerLimit)
-            await fetchBrowsePage(append: false)
-        case .favorites:
-            await fetchFavoritesPage(append: false)
-        case .pool:
-            await fetchPoolPage(append: false)
-        case .popular:
-            if feedChannel == .personal {
-                let tagSets = PersonalFeedStore.shared.personalSets.map(\.tags)
-                if tagSets.isEmpty {
-                    personalAggregator = nil
-                    allPosts = []
-                    loadedPostIDs = []
-                    hasMorePages = false
-                    updatePageTagsForVisiblePage()
-                    return
-                }
-                personalAggregator = PersonalFeedAggregator(
-                    tagSets: tagSets,
-                    clients: servers,
-                    perServerLimit: Self.perServerLimit
-                )
-                await fetchPersonalPage(append: false)
-            } else {
-                personalAggregator = nil
-                await fetchPopularPage(append: false)
-            }
-        }
+        pageTagsRefreshTask?.cancel()
         updatePageTagsForVisiblePage()
-        await fillFilteredPostsIfNeeded()
+
+        if mode == .browse {
+            browseAggregator = PostFeedAggregator(clients: servers, perServerLimit: Self.perServerLimit)
+        }
+        personalAggregator = mode == .popular && feedChannel == .personal
+            ? PersonalFeedAggregator(
+                tagSets: PersonalFeedStore.shared.personalSets.map(\.tags),
+                clients: servers,
+                perServerLimit: Self.perServerLimit
+            )
+            : nil
+        await loadPageBatch(isInitial: true)
     }
 
-    private func fetchBrowsePage(append: Bool) async {
+    private func loadPageBatch(isInitial: Bool) async {
+        guard !Task.isCancelled else { return }
+        let generation = postsLoadGeneration
+        let initialCount = posts.count
+        errorMessage = nil
+        needsMorePostsAction = false
+        setLoading(isInitial: isInitial, true)
+
+        let task = Task {
+            defer {
+                if generation == postsLoadGeneration {
+                    postsLoadTask = nil
+                    setLoading(isInitial: isInitial, false)
+                    if !Task.isCancelled {
+                        needsMorePostsAction = hasMorePages && posts.count == initialCount && loadedThroughPage > 0
+                        if isInitial { updatePageTagsForVisiblePage() }
+                    }
+                }
+            }
+            // A page can contain only filtered posts or IDs already seen in the feed.
+            for _ in 0..<9 {
+                let previousPage = loadedThroughPage
+                await fetchNextPage(generation: generation)
+                guard !Task.isCancelled, generation == postsLoadGeneration, hasMorePages,
+                      loadedThroughPage > previousPage, posts.count == initialCount else { return }
+            }
+        }
+        postsLoadTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func fetchNextPage(generation: Int) async {
+        guard !Task.isCancelled else { return }
+        do {
+            switch mode {
+            case .browse:
+                try await fetchBrowsePage(generation: generation)
+            case .favorites:
+                await fetchFavoritesPage(generation: generation)
+            case .pool:
+                try await fetchPoolPage(generation: generation)
+            case .popular:
+                if feedChannel == .personal {
+                    try await fetchPersonalPage(generation: generation)
+                } else {
+                    try await fetchPopularPage(generation: generation)
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch let error as URLError where error.code == .cancelled {
+            return
+        } catch {
+            guard !Task.isCancelled, generation == postsLoadGeneration else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func fetchBrowsePage(generation: Int) async throws {
         guard let aggregator = browseAggregator else { return }
         guard aggregator.hasMore else {
             hasMorePages = false
             return
         }
 
-        let generation = postsLoadGeneration
-        let isInitial = !append && posts.isEmpty
-        setLoading(isInitial: isInitial, true)
-        defer { setLoading(isInitial: isInitial, false) }
-
         let query = tagQuery.searchString
         let ratingFilter = AppSettingsStore.shared.ratingFilter
-        do {
-            let fetched = try await aggregator.loadNextPage { client, page, limit in
-                let tags = Self.query(query, withRating: ratingFilter, flavor: client.apiFlavor)
-                return try await client.fetchPosts(tags: tags, page: page, limit: limit)
-            }
-            guard generation == postsLoadGeneration else { return }
-            appendPosts(fetched, isInitial: isInitial)
-            loadedThroughPage += 1
-            hasMorePages = aggregator.hasMore
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            handleFetchError(error, generation: generation, isInitial: isInitial)
+        let fetched = try await aggregator.loadNextPage { client, page, limit in
+            let tags = Self.query(query, withRating: ratingFilter, flavor: client.apiFlavor)
+            return try await client.fetchPosts(tags: tags, page: page, limit: limit)
         }
+        guard !Task.isCancelled, generation == postsLoadGeneration else { return }
+        appendPosts(fetched)
+        loadedThroughPage += 1
+        hasMorePages = aggregator.hasMore
     }
 
-    private func fetchPoolPage(append: Bool) async {
+    private func fetchPoolPage(generation: Int) async throws {
         guard hasMorePages, let poolID, let poolSite = servers.first as? BooruPools else {
             hasMorePages = false
             return
         }
 
-        let generation = postsLoadGeneration
         let pageToLoad = loadedThroughPage + 1
-        let isInitial = !append && posts.isEmpty
-        setLoading(isInitial: isInitial, true)
-        defer { setLoading(isInitial: isInitial, false) }
-
-        do {
-            let fetched = try await poolSite.fetchPoolPosts(
-                poolID: poolID,
-                page: pageToLoad,
-                limit: Self.pageSize
-            )
-            guard generation == postsLoadGeneration else { return }
-            appendPosts(fetched, isInitial: isInitial)
-            loadedThroughPage = pageToLoad
-            hasMorePages = !fetched.isEmpty
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            handleFetchError(error, generation: generation, isInitial: isInitial)
-        }
+        let fetched = try await poolSite.fetchPoolPosts(poolID: poolID, page: pageToLoad, limit: Self.pageSize)
+        guard !Task.isCancelled, generation == postsLoadGeneration else { return }
+        appendPosts(fetched)
+        loadedThroughPage = pageToLoad
+        hasMorePages = !fetched.isEmpty
     }
 
-    private func fetchPopularPage(append: Bool) async {
-        // popular endpoints return a single fixed list; there is no pagination.
-        guard !append else { return }
-
+    private func fetchPopularPage(generation: Int) async throws {
         let popularServers = servers.compactMap { $0 as? BooruPopular }
         guard !popularServers.isEmpty else {
             hasMorePages = false
-            allPosts = []
-            loadedPostIDs = []
             return
         }
 
-        let generation = postsLoadGeneration
         let period = popularPeriod
-        isLoading = true
-        defer { isLoading = false }
-
-        do {
-            var byServer: [Int: [BooruPost]] = [:]
-            var failureCount = 0
-            try await withThrowingTaskGroup(of: (Int, [BooruPost]?).self) { group in
-                for (index, server) in popularServers.enumerated() {
-                    group.addTask {
-                        do {
-                            return (index, try await server.fetchPopular(period: period))
-                        } catch is CancellationError {
-                            throw CancellationError()
-                        } catch let urlError as URLError where urlError.code == .cancelled {
-                            throw CancellationError()
-                        } catch {
-                            return (index, nil)
-                        }
-                    }
-                }
-                for try await (index, posts) in group {
-                    if let posts {
-                        byServer[index] = posts
-                    } else {
-                        failureCount += 1
+        var byServer: [Int: [BooruPost]] = [:]
+        try await withThrowingTaskGroup(of: (Int, [BooruPost]?).self) { group in
+            for (index, server) in popularServers.enumerated() {
+                group.addTask {
+                    do {
+                        return (index, try await server.fetchPopular(period: period))
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch let urlError as URLError where urlError.code == .cancelled {
+                        throw CancellationError()
+                    } catch {
+                        return (index, nil)
                     }
                 }
             }
-            guard generation == postsLoadGeneration else { return }
-
-            if byServer.isEmpty, failureCount > 0 {
-                throw PostFeedAggregatorError.allServersFailed
+            for try await (index, posts) in group {
+                byServer[index] = posts
             }
-
-            let merged = Self.interleave(byServer, order: Array(popularServers.indices))
-            appendPosts(merged, isInitial: true)
-            loadedThroughPage = 1
-            hasMorePages = false
-            await fillFilteredPostsIfNeeded()
-        } catch is CancellationError {
-            return
-        } catch {
-            handleFetchError(error, generation: generation, isInitial: true)
         }
+        guard !Task.isCancelled, generation == postsLoadGeneration else { return }
+        guard !byServer.isEmpty else { throw PostFeedAggregatorError.allServersFailed }
+
+        let merged = Self.interleave(byServer, order: Array(popularServers.indices))
+        appendPosts(merged)
+        loadedThroughPage = 1
+        hasMorePages = false
     }
 
-    private func fetchPersonalPage(append: Bool) async {
-        guard let aggregator = personalAggregator else {
+    private func fetchPersonalPage(generation: Int) async throws {
+        guard let aggregator = personalAggregator, aggregator.hasMore else {
             hasMorePages = false
             return
         }
-        guard aggregator.hasMore else {
-            hasMorePages = false
-            return
-        }
-
-        let generation = postsLoadGeneration
-        let isInitial = !append && posts.isEmpty
-        setLoading(isInitial: isInitial, true)
-        defer { setLoading(isInitial: isInitial, false) }
 
         let ratingFilter = AppSettingsStore.shared.ratingFilter
-        do {
-            let fetched = try await aggregator.loadNextPage(ratingFilter: ratingFilter) { base, filter, flavor in
-                Self.query(base, withRating: filter, flavor: flavor)
-            }
-            guard generation == postsLoadGeneration else { return }
-            appendPosts(fetched, isInitial: isInitial, resortByDate: true)
-            loadedThroughPage += 1
-            hasMorePages = aggregator.hasMore
-            await fillFilteredPostsIfNeeded()
-        } catch is CancellationError {
-            return
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            return
-        } catch {
-            handleFetchError(error, generation: generation, isInitial: isInitial)
+        let fetched = try await aggregator.loadNextPage(ratingFilter: ratingFilter) { base, filter, flavor in
+            Self.query(base, withRating: filter, flavor: flavor)
         }
+        guard !Task.isCancelled, generation == postsLoadGeneration else { return }
+        appendPosts(fetched, mergeByDate: true)
+        loadedThroughPage += 1
+        hasMorePages = aggregator.hasMore
     }
 
-    private func fetchFavoritesPage(append: Bool) async {
+    private func fetchFavoritesPage(generation: Int) async {
         guard hasMorePages else { return }
 
-        let generation = postsLoadGeneration
         let pageToLoad = loadedThroughPage + 1
-        let isInitial = !append && posts.isEmpty
-        setLoading(isInitial: isInitial, true)
-        defer { setLoading(isInitial: isInitial, false) }
-
         let start = (pageToLoad - 1) * Self.pageSize
         guard start < favoritePairs.count else {
             hasMorePages = false
@@ -560,34 +549,30 @@ final class BrowseViewModel {
         }
 
         let slice = Array(favoritePairs[start..<min(start + Self.pageSize, favoritePairs.count)])
-        let order = Dictionary(
-            uniqueKeysWithValues: slice.enumerated().map { ("\($0.element.server.siteID)#\($0.element.id)", $0.offset) }
-        )
+        let fetched = await withTaskGroup(of: (Int, BooruPost?).self) { group in
+            var pending = slice.enumerated().makeIterator()
+            var ordered = [BooruPost?](repeating: nil, count: slice.count)
 
-        var fetched: [BooruPost] = []
-        // Cap concurrency at 6 parallel requests per chunk. Individual failures are dropped
-        // (via `try?`) so a single bad server doesn't blank the favorites page.
-        for chunkStart in stride(from: 0, to: slice.count, by: 6) {
-            let chunk = Array(slice[chunkStart..<min(chunkStart + 6, slice.count)])
-            let batch = await withTaskGroup(of: BooruPost?.self) { group in
-                for target in chunk {
-                    group.addTask {
-                        try? await target.server.fetchPost(id: target.id)
-                    }
-                }
-                return await group.reduce(into: [BooruPost]()) { partial, post in
-                    if let post { partial.append(post) }
+            func enqueueNext() {
+                guard let (index, target) = pending.next() else { return }
+                group.addTaskUnlessCancelled {
+                    (index, try? await target.server.fetchPost(id: target.id))
                 }
             }
-            fetched.append(contentsOf: batch)
+
+            for _ in 0..<min(6, slice.count) {
+                enqueueNext()
+            }
+            while let (index, post) = await group.next() {
+                ordered[index] = post
+                enqueueNext()
+            }
+            return ordered.compactMap { $0 }
         }
 
-        guard generation == postsLoadGeneration else { return }
-
-        fetched.sort { (order[$0.globalID] ?? 0) < (order[$1.globalID] ?? 0) }
-        appendPosts(fetched, isInitial: isInitial)
+        guard !Task.isCancelled, generation == postsLoadGeneration else { return }
+        appendPosts(fetched)
         FavoritePostStore.shared.backfillPreviews(from: fetched)
-
         loadedThroughPage = pageToLoad
         hasMorePages = start + Self.pageSize < favoritePairs.count
     }
@@ -611,17 +596,19 @@ final class BrowseViewModel {
         favoritePairs = pairs
     }
 
-    private func appendPosts(_ fetched: [BooruPost], isInitial: Bool, resortByDate: Bool = false) {
-        if isInitial {
-            allPosts = fetched
-            loadedPostIDs = Set(fetched.map(\.globalID))
+    private func appendPosts(_ fetched: [BooruPost], mergeByDate: Bool = false) {
+        let unique = fetched.filter { loadedPostIDs.insert($0.globalID).inserted }
+        guard !unique.isEmpty else { return }
+
+        // Release the previous snapshot before mutating the backing array.
+        visiblePosts = nil
+        if mergeByDate, let oldest = allPosts.last, let newest = unique.first,
+           PersonalFeedAggregator.recencySort(newest, oldest) {
+            allPosts = PersonalFeedAggregator.mergeByRecency(allPosts, unique)
         } else {
-            let unique = fetched.filter { loadedPostIDs.insert($0.globalID).inserted }
             allPosts.append(contentsOf: unique)
         }
-        if resortByDate {
-            allPosts.sort(by: PersonalFeedAggregator.recencySort)
-        }
+        postsRevision += 1
     }
 
     private func setLoading(isInitial: Bool, _ isOn: Bool) {
@@ -629,17 +616,6 @@ final class BrowseViewModel {
             isLoading = isOn
         } else {
             isLoadingMore = isOn
-        }
-    }
-
-    private func handleFetchError(_ error: Error, generation: Int, isInitial: Bool) {
-        guard generation == postsLoadGeneration else { return }
-        if isInitial {
-            errorMessage = error.localizedDescription
-            allPosts = []
-            loadedPostIDs = []
-            tagChrome.clear()
-            pageTagsResolveTask?.cancel()
         }
     }
 
@@ -672,15 +648,6 @@ final class BrowseViewModel {
     /// Reload when the global rating filter changes (server query + client filter must stay in sync).
     func applyRatingFilterChange() async {
         await loadPosts(resetPage: true)
-    }
-
-    /// When the client filter empties the visible list but more pages exist, keep paging.
-    func fillFilteredPostsIfNeeded() async {
-        var guardCount = 0
-        while posts.isEmpty, hasMorePages, !isLoading, !isLoadingMore, guardCount < 8 {
-            guardCount += 1
-            await loadMorePosts()
-        }
     }
 
     private static func interleave(_ groups: [Int: [BooruPost]], order: [Int]) -> [BooruPost] {
@@ -838,11 +805,13 @@ final class BrowseViewModel {
     }
 
     private func updatePageTagsForVisiblePage() {
+        let posts = self.posts
         let start = (visiblePage - 1) * Self.pageSize
         guard start < posts.count else {
             if posts.isEmpty {
                 updatePageTags(from: [])
                 pageTagsResolveTask?.cancel()
+                tagChrome.setResolving(false)
             }
             return
         }
@@ -914,7 +883,11 @@ final class BrowseViewModel {
 
         tagChrome.setResolving(true)
         pageTagsResolveTask = Task {
-            defer { tagChrome.setResolving(false) }
+            defer {
+                if !Task.isCancelled, visiblePage == expectedPage, loadGeneration == postsLoadGeneration {
+                    tagChrome.setResolving(false)
+                }
+            }
 
             await withTaskGroup(of: Void.self) { group in
                 for server in servers {

@@ -76,13 +76,23 @@ final class BooruVerseTests: XCTestCase {
         XCTAssertFalse(PersonalFeedAggregator.recencySort(undated, dated))
     }
 
+    func testRecencyMergeInterleavesPages() {
+        let newer = makePost(id: 1, createdAt: Date(timeIntervalSince1970: 300))
+        let middle = makePost(id: 2, createdAt: Date(timeIntervalSince1970: 200))
+        let older = makePost(id: 3, createdAt: Date(timeIntervalSince1970: 100))
+        let undated = makePost(id: 4, createdAt: nil)
+
+        let merged = PersonalFeedAggregator.mergeByRecency([newer, older], [middle, undated])
+        XCTAssertEqual(merged.map(\.globalID), [newer, middle, older, undated].map(\.globalID))
+    }
+
     // MARK: - Aggregator failures
 
     @MainActor
     func testPostFeedAggregatorThrowsWhenAllServersFail() async throws {
         let clients: [any BooruSite & BooruBrowsing] = [
-            FailingBrowseSite(siteID: "a"),
-            FailingBrowseSite(siteID: "b"),
+            BrowseSiteStub(siteID: "a"),
+            BrowseSiteStub(siteID: "b"),
         ]
         let aggregator = PostFeedAggregator(clients: clients, perServerLimit: 10)
 
@@ -94,13 +104,14 @@ final class BooruVerseTests: XCTestCase {
         } catch PostFeedAggregatorError.allServersFailed {
             // expected
         }
+        XCTAssertTrue(aggregator.hasMore)
     }
 
     @MainActor
     func testPostFeedAggregatorSucceedsWhenOneServerWorks() async throws {
         let clients: [any BooruSite & BooruBrowsing] = [
-            FailingBrowseSite(siteID: "a"),
-            FailingBrowseSite(siteID: "b"),
+            BrowseSiteStub(siteID: "a"),
+            BrowseSiteStub(siteID: "b"),
         ]
         let aggregator = PostFeedAggregator(clients: clients, perServerLimit: 10)
         let post = makePost(id: 42, createdAt: Date())
@@ -112,17 +123,70 @@ final class BooruVerseTests: XCTestCase {
             throw URLError(.timedOut)
         }
         XCTAssertEqual(page.map(\.globalID), [post.globalID])
+
+        let recovered = makePost(id: 43, createdAt: Date())
+        let nextPage = try await aggregator.loadNextPage { client, page, _ in
+            guard client.siteID == "a", page == 1 else { return [] }
+            return [recovered]
+        }
+        XCTAssertEqual(nextPage.map(\.globalID), [recovered.globalID])
+    }
+
+    @MainActor
+    func testBrowseLoadsPastEntirelyFilteredFirstPage() async {
+        let settings = AppSettingsStore.shared
+        let previousFilter = settings.ratingFilter
+        settings.ratingFilter = .safeOnly
+        defer { settings.ratingFilter = previousFilter }
+
+        let hidden = makePost(id: 1, createdAt: nil, rating: .explicit)
+        let visible = makePost(id: 2, createdAt: nil)
+        let site = BrowseSiteStub(siteID: "test") { page, limit in
+            page == 1 ? Array(repeating: hidden, count: limit) : [visible]
+        }
+        let model = BrowseViewModel(site: site)
+
+        await model.loadPosts(resetPage: true)
+
+        XCTAssertEqual(model.posts.map(\.globalID), [visible.globalID])
+        XCTAssertEqual(model.loadedThroughPage, 2)
+        XCTAssertEqual(model.index(ofPostID: visible.globalID), 0)
+        XCTAssertFalse(model.isLoading)
+    }
+
+    @MainActor
+    func testGalleryKeepsRelatedPostWhenBrowseAddsPage() async {
+        let first = makePost(id: 1, createdAt: nil)
+        let next = makePost(id: 2, createdAt: nil)
+        let related = makePost(id: 3, createdAt: nil)
+        let site = BrowseSiteStub(siteID: "test") { page, limit in
+            page == 1 ? Array(repeating: first, count: limit) : [next]
+        }
+        let model = BrowseViewModel(site: site)
+        await model.loadPosts(resetPage: true)
+
+        let gallery = GalleryCoordinator()
+        gallery.open(model: model, postID: first.globalID)
+        gallery.selectRelated(related)
+        let revision = gallery.postsRevision
+        gallery.syncFromModel()
+        XCTAssertEqual(gallery.postsRevision, revision)
+
+        await model.loadMorePosts()
+        gallery.syncFromModel()
+        XCTAssertEqual(gallery.posts.map(\.globalID), [first, next, related].map(\.globalID))
+        XCTAssertEqual(gallery.selectedPostID, related.globalID)
     }
 
     // MARK: - Helpers
 
-    private func makePost(id: Int, createdAt: Date?) -> BooruPost {
+    private func makePost(id: Int, createdAt: Date?, rating: BooruRating = .safe) -> BooruPost {
         BooruPost(
             serverID: "test",
             id: id,
             md5: "",
             tags: [],
-            rating: .safe,
+            rating: rating,
             score: 0,
             width: 100,
             height: 100,
@@ -138,15 +202,24 @@ final class BooruVerseTests: XCTestCase {
     }
 }
 
-/// Minimal failing stub for aggregator tests.
-nonisolated private struct FailingBrowseSite: BooruSite, BooruBrowsing {
+nonisolated private struct BrowseSiteStub: BooruSite, BooruBrowsing {
     let siteID: String
+    let fetchPage: @Sendable (Int, Int) async throws -> [BooruPost]
+
+    init(
+        siteID: String,
+        fetchPage: @escaping @Sendable (Int, Int) async throws -> [BooruPost] = { _, _ in throw URLError(.timedOut) }
+    ) {
+        self.siteID = siteID
+        self.fetchPage = fetchPage
+    }
+
     var displayName: String { siteID }
     var baseURL: URL { URL(string: "https://example.com")! }
     var apiFlavor: BooruAPIFlavor { .moebooru }
 
     func fetchPosts(tags: String, page: Int, limit: Int) async throws -> [BooruPost] {
-        throw URLError(.timedOut)
+        try await fetchPage(page, limit)
     }
 
     func suggestTags(currentTags: [String], fragment: String, limit: Int) async throws -> [BooruTag] {

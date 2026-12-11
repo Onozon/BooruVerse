@@ -39,6 +39,14 @@ final class SelectionStore {
         ids.insert(post.globalID)
     }
 
+    func select(_ candidates: [BooruPost]) {
+        var selectedIDs = ids
+        let additions = candidates.filter { selectedIDs.insert($0.globalID).inserted }
+        guard !additions.isEmpty else { return }
+        ids = selectedIDs
+        posts.append(contentsOf: additions)
+    }
+
     func remove(globalID: String) {
         guard ids.remove(globalID) != nil else { return }
         posts.removeAll { $0.globalID == globalID }

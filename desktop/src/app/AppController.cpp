@@ -19,7 +19,9 @@
 #include "core/TagIndexStore.h"
 
 #include <QDesktopServices>
+#include <QDateTime>
 #include <QFile>
+#include <QPointer>
 #include <QSettings>
 #include <QTimer>
 #include <QUrl>
@@ -118,8 +120,12 @@ AppController::AppController(QObject *parent)
         emit viewerChanged();
         emit peekChanged();
         emit favoriteFolderChanged();
-        if (m_tab == Favorites && !m_refreshingFavorites)
-            reloadFavorites();
+        if (m_tab == Favorites) {
+            if (m_refreshingFavorites)
+                showFavoriteSnapshots();
+            else
+                reloadFavorites();
+        }
     });
     connect(&SelectionStore::instance(), &SelectionStore::countChanged, this, [this]() {
         m_posts->refreshSelection();
@@ -347,6 +353,8 @@ void AppController::reload() {
     const int index = sessionIndex(m_tab);
     if (index >= 0)
         m_sessions[index].fingerprint.clear();
+    if (m_tab == Favorites)
+        m_recentFavoriteRefreshes.clear();
     reloadCurrent();
 }
 
@@ -678,6 +686,28 @@ void AppController::reloadBrowse() {
 }
 
 void AppController::reloadFavorites() {
+    showFavoriteSnapshots();
+    if (m_refreshingFavorites)
+        return;
+
+    constexpr qint64 freshnessMs = 5 * 60 * 1000;
+    const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - freshnessMs;
+    for (auto it = m_recentFavoriteRefreshes.begin(); it != m_recentFavoriteRefreshes.end();) {
+        if (it.value() <= cutoff)
+            it = m_recentFavoriteRefreshes.erase(it);
+        else
+            ++it;
+    }
+    for (const auto &post : FavoriteStore::instance().postsInFolder(m_favoriteFolderId)) {
+        if (post.id > 0 && !m_recentFavoriteRefreshes.contains(post.globalId()))
+            m_favoriteRefreshQueue.enqueue(post);
+    }
+    m_refreshFolderId = m_favoriteFolderId;
+    m_refreshingFavorites = true;
+    pumpFavoriteRefresh();
+}
+
+void AppController::showFavoriteSnapshots() {
     m_poolDetail = false;
     QVector<BooruPost> posts;
     for (const BooruPost &post : FavoriteStore::instance().postsInFolder(m_favoriteFolderId)) {
@@ -689,38 +719,43 @@ void AppController::reloadFavorites() {
     m_sessions[SecFavorites].fingerprint = fingerprint();
     m_status = QStringLiteral("%1 favorites").arg(posts.size());
     emit statusChanged();
+}
 
-    if (m_refreshingFavorites)
+void AppController::pumpFavoriteRefresh() {
+    if (!m_refreshingFavorites)
         return;
-    m_refreshingFavorites = true;
-    auto *pending = new int(0);
-    for (const BooruPost &post : FavoriteStore::instance().posts()) {
+    constexpr int maxConcurrent = 6;
+    if (m_tab != Favorites || m_refreshFolderId != m_favoriteFolderId)
+        m_favoriteRefreshQueue.clear();
+
+    while (m_favoriteRequestsInFlight < maxConcurrent && !m_favoriteRefreshQueue.isEmpty()) {
+        const BooruPost post = m_favoriteRefreshQueue.dequeue();
         const BooruServer server = ServerStore::instance().serverFor(post.serverId);
         if (server.host.isEmpty())
             continue;
-        ++*pending;
-        BooruClient::fetchPost(server, post.id, [this, pending](QVector<BooruPost> fresh, QString) {
-            if (!fresh.isEmpty())
-                FavoriteStore::instance().updateSnapshot(fresh.first());
-            if (--*pending > 0)
+        ++m_favoriteRequestsInFlight;
+        BooruClient::fetchPost(server, post.id, [owner = QPointer<AppController>(this), id = post.globalId()](QVector<BooruPost> fresh, QString) {
+            if (!owner)
                 return;
-            delete pending;
-            m_refreshingFavorites = false;
-            if (m_tab == Favorites) {
-                QVector<BooruPost> posts;
-                for (const BooruPost &updated : FavoriteStore::instance().postsInFolder(m_favoriteFolderId)) {
-                    if (updated.allowedBy(filter()))
-                        posts.append(updated);
-                }
-                showPosts(posts, false);
-                m_sessions[SecFavorites].posts = posts;
+            if (!fresh.isEmpty() && fresh.first().globalId() == id) {
+                owner->m_favoriteRefreshResults.append(fresh.first());
+                owner->m_recentFavoriteRefreshes.insert(id, QDateTime::currentMSecsSinceEpoch());
             }
+            --owner->m_favoriteRequestsInFlight;
+            QTimer::singleShot(0, owner.data(), [owner] {
+                if (owner)
+                    owner->pumpFavoriteRefresh();
+            });
         });
     }
-    if (*pending == 0) {
-        delete pending;
-        m_refreshingFavorites = false;
-    }
+    if (m_favoriteRequestsInFlight > 0)
+        return;
+
+    FavoriteStore::instance().updateSnapshots(m_favoriteRefreshResults);
+    m_favoriteRefreshResults.clear();
+    m_refreshingFavorites = false;
+    if (m_tab == Favorites && m_refreshFolderId != m_favoriteFolderId)
+        reloadFavorites();
 }
 
 void AppController::reloadPools() {
@@ -767,8 +802,15 @@ void AppController::handlePage(FeedAggregator *source, const QVector<BooruPost> 
 
 void AppController::showPosts(const QVector<BooruPost> &posts, bool append) {
     if (append) {
+        const bool canExtend = m_layout.frames.size() == m_currentPosts.size() && !m_layout.indexesByColumn.isEmpty();
         m_currentPosts += posts;
+        if (canExtend)
+            extendGalleryLayout(m_layout, m_currentPosts);
         m_posts->appendPosts(posts);
+        if (canExtend) {
+            emit layoutChanged();
+            return;
+        }
     } else {
         m_currentPosts = posts;
         m_posts->setPosts(posts);
@@ -1096,13 +1138,8 @@ double AppController::itemH(int index) const {
 
 QVariantList AppController::indexesInYRange(double top, double bottom) const {
     QVariantList out;
-    if (bottom < top)
-        std::swap(top, bottom);
-    for (int i = 0; i < m_layout.frames.size(); ++i) {
-        const QRectF &frame = m_layout.frames[i];
-        if (frame.bottom() >= top && frame.top() <= bottom)
-            out.append(i);
-    }
+    for (int index : m_layout.indexesInYRange(top, bottom))
+        out.append(index);
     return out;
 }
 

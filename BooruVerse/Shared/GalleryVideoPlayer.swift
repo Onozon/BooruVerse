@@ -51,7 +51,7 @@ struct GalleryVideoPlayer: View {
             await prepare(isActive: isActive)
         }
         .onDisappear {
-            VideoPlaybackSupport.removeFile(localURL)
+            RemoteMediaFiles.removeFile(localURL)
             localURL = nil
         }
     }
@@ -62,8 +62,11 @@ struct GalleryVideoPlayer: View {
         if localURL != nil { return }
         failed = false
         loading = true
-        let file = await VideoPlaybackSupport.downloadToTempFile(from: url)
-        guard !Task.isCancelled else { return }
+        let file = try? await RemoteMediaFiles.download(from: url, fallbackExtension: "mp4")
+        guard !Task.isCancelled else {
+            RemoteMediaFiles.removeFile(file)
+            return
+        }
         loading = false
         if let file {
             localURL = file
@@ -73,8 +76,17 @@ struct GalleryVideoPlayer: View {
     }
 }
 
-enum VideoPlaybackSupport {
+nonisolated enum RemoteMediaFiles {
     static let userAgent = "BooruVerse/1.0"
+
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 120
+        configuration.httpShouldSetCookies = true
+        configuration.httpCookieStorage = .shared
+        return URLSession(configuration: configuration)
+    }()
 
     static func httpHeaders(for url: URL) -> [String: String] {
         var headers = ["User-Agent": userAgent]
@@ -94,38 +106,31 @@ enum VideoPlaybackSupport {
         }
     }
 
-    static func downloadToTempFile(from url: URL) async -> URL? {
+    static func download(from url: URL, fallbackExtension: String) async throws -> URL {
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
         for (key, value) in httpHeaders(for: url) {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 120
-        config.httpShouldSetCookies = true
-        config.httpCookieStorage = HTTPCookieStorage.shared
-        let session = URLSession(configuration: config)
-
-        do {
-            let (tempURL, response) = try await session.download(for: request)
-            if let http = response as? HTTPURLResponse {
-                guard (200..<300).contains(http.statusCode) else { return nil }
-                let type = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-                if type.contains("text/html") { return nil }
-            }
-            let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
-            let dest = FileManager.default.temporaryDirectory
-                .appendingPathComponent("booru-video-\(UUID().uuidString).\(ext)")
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
-            }
-            try FileManager.default.moveItem(at: tempURL, to: dest)
-            return dest
-        } catch {
-            return nil
+        let (tempURL, response) = try await session.download(for: request)
+        defer { removeFile(tempURL) }
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
         }
+        let type = response.mimeType?.lowercased() ?? ""
+        let size = try tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0, !type.hasPrefix("text/"), type != "application/json", type != "application/xhtml+xml" else {
+            throw URLError(.cannotDecodeContentData)
+        }
+
+        let ext = url.pathExtension.isEmpty ? fallbackExtension : url.pathExtension
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("booru-media-\(UUID().uuidString)")
+            .appendingPathExtension(ext)
+        try FileManager.default.moveItem(at: tempURL, to: dest)
+        return dest
     }
 
     static func removeFile(_ url: URL?) {
@@ -295,7 +300,7 @@ final class WebVideoContainerView: UIView {
 
     func load(fileURL: URL) {
         loadedURL = fileURL
-        let mime = VideoPlaybackSupport.mimeType(for: fileURL)
+        let mime = RemoteMediaFiles.mimeType(for: fileURL)
         webView.loadHTMLString(localVideoHTML(mimeType: mime), baseURL: nil)
     }
 
@@ -464,7 +469,7 @@ final class WebVideoContainerView: NSView {
 
     func load(fileURL: URL) {
         loadedURL = fileURL
-        let mime = VideoPlaybackSupport.mimeType(for: fileURL)
+        let mime = RemoteMediaFiles.mimeType(for: fileURL)
         webView.loadHTMLString(localVideoHTML(mimeType: mime), baseURL: nil)
     }
 
@@ -482,30 +487,66 @@ final class WebVideoContainerView: NSView {
 final class LocalVideoSchemeHandler: NSObject, WKURLSchemeHandler {
     static let scheme = "booruvideo"
     var fileURL: URL?
+    private var requests: [ObjectIdentifier: Task<Void, Never>] = [:]
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         guard let fileURL else {
             urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
-        do {
-            let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
-            let mime = VideoPlaybackSupport.mimeType(for: fileURL)
-            let response = URLResponse(
-                url: urlSchemeTask.request.url ?? fileURL,
-                mimeType: mime,
-                expectedContentLength: data.count,
-                textEncodingName: nil
-            )
-            urlSchemeTask.didReceive(response)
-            urlSchemeTask.didReceive(data)
-            urlSchemeTask.didFinish()
-        } catch {
-            urlSchemeTask.didFailWithError(error)
+        let id = ObjectIdentifier(urlSchemeTask as AnyObject)
+        requests[id]?.cancel()
+        requests[id] = Task {
+            defer {
+                if !Task.isCancelled { requests[id] = nil }
+            }
+            do {
+                let reader = LocalVideoReader()
+                let length = try await reader.open(fileURL)
+                try Task.checkCancellation()
+                let response = URLResponse(
+                    url: urlSchemeTask.request.url ?? fileURL,
+                    mimeType: RemoteMediaFiles.mimeType(for: fileURL),
+                    expectedContentLength: Int(exactly: length) ?? -1,
+                    textEncodingName: nil
+                )
+                urlSchemeTask.didReceive(response)
+                while !Task.isCancelled {
+                    let data = try await reader.nextChunk()
+                    try Task.checkCancellation()
+                    guard let data else {
+                        urlSchemeTask.didFinish()
+                        return
+                    }
+                    urlSchemeTask.didReceive(data)
+                }
+            } catch {
+                if !Task.isCancelled { urlSchemeTask.didFailWithError(error) }
+            }
         }
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        let id = ObjectIdentifier(urlSchemeTask as AnyObject)
+        requests.removeValue(forKey: id)?.cancel()
+    }
+}
+
+private actor LocalVideoReader {
+    private var file: FileHandle?
+
+    func open(_ url: URL) throws -> UInt64 {
+        let handle = try FileHandle(forReadingFrom: url)
+        let length = try handle.seekToEnd()
+        try handle.seek(toOffset: 0)
+        file = handle
+        return length
+    }
+
+    func nextChunk() throws -> Data? {
+        guard let data = try file?.read(upToCount: 256 * 1_024), !data.isEmpty else { return nil }
+        return data
+    }
 }
 
 private func localVideoHTML(mimeType: String) -> String {

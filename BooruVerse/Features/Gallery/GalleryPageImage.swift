@@ -10,7 +10,6 @@ struct GalleryPageImage: View {
     var isActive: Bool = true
     @Binding var isMuted: Bool
     var showsMuteButton: Bool = false
-    var onImageLoaded: (() -> Void)?
 
     @State private var platformImage: PlatformImage?
     @State private var animated: AnimatedImageDecoder.Decoded?
@@ -20,6 +19,11 @@ struct GalleryPageImage: View {
         imageOverride ?? platformImage
     }
 
+    private var loadID: String {
+        let url = post.playbackURL?.absoluteString ?? post.globalID
+        return post.prefersAnimatedOriginal ? "\(url)|\(isActive)" : url
+    }
+
     var body: some View {
         ZStack {
             Color.black
@@ -27,8 +31,13 @@ struct GalleryPageImage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .transaction { $0.animation = nil }
-        .task(id: post.playbackURL?.absoluteString ?? post.globalID) {
+        .task(id: loadID) {
             await load()
+        }
+        .onChange(of: loadPriority) { _, priority in
+            if priority == .high {
+                RemoteImageLoaderBridge.boostPriority(for: post.viewerURL, to: .high, maxPixelSize: nil)
+            }
         }
     }
 
@@ -75,18 +84,26 @@ struct GalleryPageImage: View {
         }
 
         if let cached = await RemoteImageLoaderBridge.cachedImage(for: url) {
+            guard !Task.isCancelled else { return }
             platformImage = cached
-            onImageLoaded?()
             return
         }
 
-        guard let image = await RemoteImageLoaderBridge.load(url: url, priority: loadPriority) else {
-            failed = true
-            return
+        if let preview = await RemoteImageLoaderBridge.cachedImage(
+            for: post.previewURL,
+            maxPixelSize: RemoteImageLoaderDefaults.thumbnailPixelSize
+        ) {
+            guard !Task.isCancelled else { return }
+            platformImage = preview
         }
 
-        platformImage = image
-        onImageLoaded?()
+        let image = await RemoteImageLoaderBridge.load(url: url, priority: loadPriority)
+        guard !Task.isCancelled else { return }
+        if let image {
+            platformImage = image
+        } else {
+            failed = platformImage == nil
+        }
     }
 
     private func loadPossiblyAnimated(url: URL) async {
@@ -95,33 +112,17 @@ struct GalleryPageImage: View {
             for: preview,
             maxPixelSize: RemoteImageLoaderDefaults.thumbnailPixelSize
            ) {
+            guard !Task.isCancelled else { return }
             platformImage = cached
         }
-
-        var request = URLRequest(url: url)
-        request.setValue("BooruVerse/1.0", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 45
-
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
-                failed = platformImage == nil
-                return
-            }
-            guard let decoded = AnimatedImageDecoder.decode(data) else {
-                failed = platformImage == nil
-                return
-            }
-            if decoded.isAnimated {
-                animated = decoded
-            } else if let still = decoded.still {
-                platformImage = still
-            } else {
-                failed = platformImage == nil
-                return
-            }
-            onImageLoaded?()
-        } catch {
+        guard isActive, !Task.isCancelled else { return }
+        let decoded = try? await AnimatedImageDecoder.load(from: url)
+        guard !Task.isCancelled else { return }
+        if let decoded, decoded.isAnimated {
+            animated = decoded
+        } else if let still = decoded?.still {
+            platformImage = still
+        } else {
             failed = platformImage == nil
         }
     }

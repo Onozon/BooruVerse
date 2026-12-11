@@ -18,6 +18,7 @@
 #include <QThreadPool>
 #include <QUrl>
 
+#include <algorithm>
 #include <atomic>
 
 namespace {
@@ -164,7 +165,9 @@ public:
             job->reply->abort();
             return;
         }
-        // Decode may already be running without a Job entry; nothing to abort here.
+        // A decoding job can still satisfy a new waiter for the same key.
+        if (job->started)
+            return;
         m_queued.removeAll(job);
         m_jobs.remove(job->key);
         delete job;
@@ -178,8 +181,22 @@ public:
         m_cache.clear();
     }
 
-    void deliverDecoded(const QString &key, const QImage &image, const QString &error,
-                        const QList<QPointer<ThumbWaiter>> &waiters) {
+private:
+    struct Job {
+        QUrl url;
+        QNetworkReply *reply = nullptr;
+        QList<QPointer<ThumbWaiter>> waiters;
+        int maxPx = kDefaultMaxPx;
+        QString key;
+        bool started = false;
+    };
+
+    void finishJob(Job *job, const QImage &image, const QString &error) {
+        const auto waiters = job->waiters;
+        const QString key = job->key;
+        m_jobs.remove(key);
+        delete job;
+
         bool anyLive = false;
         for (const QPointer<ThumbWaiter> &waiter : waiters) {
             if (waiter && !waiter->cancelled)
@@ -200,16 +217,6 @@ public:
         m_inFlight = qMax(0, m_inFlight - 1);
         pump();
     }
-
-private:
-    struct Job {
-        QUrl url;
-        QNetworkReply *reply = nullptr;
-        QList<QPointer<ThumbWaiter>> waiters;
-        int maxPx = kDefaultMaxPx;
-        QString key;
-        bool started = false;
-    };
 
     explicit ThumbEngine(QObject *parent)
         : QObject(parent) {
@@ -269,55 +276,41 @@ private:
 
     void finishNetwork(Job *job, QNetworkReply *reply) {
         reply->deleteLater();
-
-        const QList<QPointer<ThumbWaiter>> waiters = job->waiters;
+        job->reply = nullptr;
         const QString key = job->key;
         const int maxPx = job->maxPx;
-        m_jobs.remove(key);
-        delete job;
 
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (reply->error() == QNetworkReply::OperationCanceledError) {
-            completeWaiters(waiters, {}, QStringLiteral("cancelled"));
-            m_inFlight = qMax(0, m_inFlight - 1);
-            pump();
+            finishJob(job, {}, QStringLiteral("cancelled"));
             return;
         }
         if (reply->error() != QNetworkReply::NoError) {
-            completeWaiters(waiters, {}, reply->errorString());
-            m_inFlight = qMax(0, m_inFlight - 1);
-            pump();
+            finishJob(job, {}, reply->errorString());
             return;
         }
         if (status && (status < 200 || status >= 300)) {
-            completeWaiters(waiters, {}, QStringLiteral("HTTP %1").arg(status));
-            m_inFlight = qMax(0, m_inFlight - 1);
-            pump();
+            finishJob(job, {}, QStringLiteral("HTTP %1").arg(status));
+            return;
+        }
+        const bool hasWaiters = std::any_of(job->waiters.cbegin(), job->waiters.cend(), [](const auto &waiter) {
+            return waiter && !waiter->cancelled;
+        });
+        if (!hasWaiters) {
+            finishJob(job, {}, QStringLiteral("cancelled"));
             return;
         }
 
         const QByteArray bytes = reply->readAll();
         // Keep m_inFlight reserved through decode so scroll storms cannot pile up.
-        QThreadPool::globalInstance()->start([this, key, bytes, maxPx, waiters]() {
+        QThreadPool::globalInstance()->start([this, key, bytes, maxPx]() {
             const QImage image = decodeScaled(bytes, maxPx);
             const QString error = image.isNull() ? QStringLiteral("decode") : QString();
             QMetaObject::invokeMethod(
                 this,
-                [this, key, image, error, waiters]() { deliverDecoded(key, image, error, waiters); },
+                [this, key, image, error]() { finishJob(m_jobs.value(key), image, error); },
                 Qt::QueuedConnection);
         });
-    }
-
-    static void completeWaiters(const QList<QPointer<ThumbWaiter>> &waiters, const QImage &image,
-                                const QString &error) {
-        for (const QPointer<ThumbWaiter> &waiter : waiters) {
-            if (!waiter)
-                continue;
-            if (waiter->cancelled)
-                waiter->complete({}, QStringLiteral("cancelled"));
-            else
-                waiter->complete(image, error);
-        }
     }
 
     QHash<QString, Job *> m_jobs;

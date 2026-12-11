@@ -38,14 +38,10 @@ struct FavoritesView: View {
         }
         .hideSystemSidebarToggle(true)
         .task {
-            model.loadTagCache()
             await model.bootstrapIfNeeded()
         }
         .onChange(of: settings.ratingFilter) { _, _ in
             Task { await model.applyRatingFilterChange() }
-        }
-        .onChange(of: favorites.activeFolderID) { _, _ in
-            Task { await model.loadFavorites() }
         }
         .onChange(of: favorites.revision) { _, _ in
             if model.mode == .favorites {

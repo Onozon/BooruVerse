@@ -44,7 +44,15 @@ final class FavoritePostStore {
     private(set) var revision = 0
     private(set) var folders: [FavoriteFolder] = []
     /// Most recently added first.
-    private(set) var entries: [FavoriteEntry] = []
+    private(set) var entries: [FavoriteEntry] = [] {
+        didSet { cachedIndex = nil }
+    }
+    @ObservationIgnored private var cachedIndex: EntryIndex?
+
+    private struct EntryIndex {
+        var byID: [String: Int] = [:]
+        var byFolder: [String: [Int]] = [:]
+    }
     var lastFolderID: String = FavoritePostStore.defaultFolderID {
         didSet {
             guard lastFolderID != oldValue else { return }
@@ -85,19 +93,33 @@ final class FavoritePostStore {
             ?? FavoriteFolder(id: Self.defaultFolderID, name: "Favorites")
     }
 
+    private func entryIndex() -> EntryIndex {
+        let entries = self.entries
+        if let cachedIndex { return cachedIndex }
+        var index = EntryIndex()
+        index.byID.reserveCapacity(entries.count)
+        for (offset, entry) in entries.enumerated() {
+            if index.byID[entry.globalID] == nil { index.byID[entry.globalID] = offset }
+            index.byFolder[entry.folderID, default: []].append(offset)
+        }
+        cachedIndex = index
+        return index
+    }
+
     func isFavorite(postID: Int, siteID: String) -> Bool {
-        entries.contains { $0.siteID == siteID && $0.postID == postID }
+        entryIndex().byID["\(siteID)#\(postID)"] != nil
     }
 
     func folderID(forPostID postID: Int, siteID: String) -> String? {
-        entries.first { $0.siteID == siteID && $0.postID == postID }?.folderID
+        guard let index = entryIndex().byID["\(siteID)#\(postID)"] else { return nil }
+        return entries[index].folderID
     }
 
     /// Favorite post IDs in `folderID` for a site, most-recent-first.
     func favoriteIDs(for siteID: String, folderID: String) -> [Int] {
-        entries.compactMap { entry in
-            guard entry.siteID == siteID, entry.folderID == folderID else { return nil }
-            return entry.postID
+        (entryIndex().byFolder[folderID] ?? []).compactMap { index in
+            let entry = entries[index]
+            return entry.siteID == siteID ? entry.postID : nil
         }
     }
 
@@ -109,13 +131,15 @@ final class FavoritePostStore {
     }
 
     func postCount(in folderID: String) -> Int {
-        entries.reduce(0) { $0 + ($1.folderID == folderID ? 1 : 0) }
+        entryIndex().byFolder[folderID]?.count ?? 0
     }
 
     /// Most-recent entries in a folder that have a cached preview (for picker thumbnails).
     func previewEntries(in folderID: String, limit: Int) -> [FavoriteEntry] {
+        guard limit > 0 else { return [] }
         var result: [FavoriteEntry] = []
-        for entry in entries where entry.folderID == folderID {
+        for index in entryIndex().byFolder[folderID] ?? [] {
+            let entry = entries[index]
             guard entry.previewURL != nil else { continue }
             result.append(entry)
             if result.count >= limit { break }
@@ -125,12 +149,11 @@ final class FavoritePostStore {
 
     /// Fill missing preview URLs after favorites are refetched from the network.
     func backfillPreviews(from posts: [BooruPost]) {
+        let indices = entryIndex().byID
         var changed = false
         for post in posts {
             guard let url = post.previewURL?.absoluteString else { continue }
-            guard let index = entries.firstIndex(where: {
-                $0.siteID == post.serverID && $0.postID == post.id
-            }) else { continue }
+            guard let index = indices[post.globalID] else { continue }
             if entries[index].previewURLString != url {
                 entries[index].previewURLString = url
                 changed = true
@@ -186,14 +209,17 @@ final class FavoritePostStore {
 
     func confirmPendingAdd(folderID: String) {
         let target = resolvedFolderID(folderID)
-        for post in pendingAdds {
-            add(
-                postID: post.postID,
-                siteID: post.siteID,
-                folderID: target,
-                previewURLString: post.previewURLString
-            )
+        let indices = entryIndex().byID
+        var movedIDs = Set<String>()
+        let updated = pendingAdds.reversed().compactMap { post -> FavoriteEntry? in
+            guard movedIDs.insert(post.globalID).inserted else { return nil }
+            let previousPreview = indices[post.globalID].flatMap { entries[$0].previewURLString }
+            var entry = post
+            entry.folderID = target
+            entry.previewURLString = post.previewURLString ?? previousPreview
+            return entry
         }
+        entries = updated + entries.filter { !movedIDs.contains($0.globalID) }
         lastFolderID = target
         let shouldClearSelection = pendingClearsSelection
         pendingAdds = []
@@ -248,28 +274,6 @@ final class FavoritePostStore {
         if activeFolderID == id { activeFolderID = Self.defaultFolderID }
         save()
         revision += 1
-    }
-
-    private func add(postID: Int, siteID: String, folderID: String, previewURLString: String? = nil) {
-        let target = resolvedFolderID(folderID)
-        if let index = entries.firstIndex(where: { $0.siteID == siteID && $0.postID == postID }) {
-            entries[index].folderID = target
-            if let previewURLString {
-                entries[index].previewURLString = previewURLString
-            }
-            let entry = entries.remove(at: index)
-            entries.insert(entry, at: 0)
-        } else {
-            entries.insert(
-                FavoriteEntry(
-                    siteID: siteID,
-                    postID: postID,
-                    folderID: target,
-                    previewURLString: previewURLString
-                ),
-                at: 0
-            )
-        }
     }
 
     private func resolvedFolderID(_ folderID: String) -> String {

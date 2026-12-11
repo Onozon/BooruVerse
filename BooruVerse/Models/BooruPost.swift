@@ -93,7 +93,8 @@ nonisolated struct BooruPost: Identifiable, Hashable, Sendable {
 
     /// Id to query with `parent:<id>` (the parent, or this post if it is the root).
     var familyRootID: Int {
-        parentID ?? id
+        if let parentID, parentID > 0 { return parentID }
+        return id
     }
 
     /// Public HTML page for this post on its host (flavor-specific path).

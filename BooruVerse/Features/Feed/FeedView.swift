@@ -69,7 +69,6 @@ struct FeedView: View {
 #endif
         }
         .task(id: session.serversRevision) {
-            model.loadTagCache()
             await model.bootstrapIfNeeded()
         }
         .onChange(of: settings.ratingFilter) { _, _ in

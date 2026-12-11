@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
 project(BooruVerseDesktop VERSION 1.3.0 LANGUAGES CXX)
 
+include(CTest)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
@@ -120,4 +122,11 @@ if(APPLE)
     set_target_properties(BooruVerse PROPERTIES
         INSTALL_RPATH "@executable_path/../Frameworks"
     )
+endif()
+
+if(BUILD_TESTING)
+    add_executable(GalleryLayoutTests tests/GalleryLayoutTests.cpp src/core/GalleryLayout.cpp)
+    target_include_directories(GalleryLayoutTests PRIVATE src)
+    target_link_libraries(GalleryLayoutTests PRIVATE Qt6::Gui)
+    add_test(NAME GalleryLayoutTests COMMAND GalleryLayoutTests)
 endif()

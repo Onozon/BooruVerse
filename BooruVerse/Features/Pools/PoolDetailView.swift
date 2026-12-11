@@ -26,7 +26,6 @@ struct PoolDetailView: View {
             navigationTitle: pool.displayName
         )
         .task {
-            model.loadTagCache()
             await model.bootstrapIfNeeded()
         }
         .onChange(of: settings.ratingFilter) { _, _ in

@@ -15,7 +15,7 @@ struct PostGalleryViewer: View {
     @Environment(PostFamilyStore.self) private var families
 
     private var selectedIndex: Int {
-        posts.firstIndex(where: { $0.globalID == selectedPostID }) ?? 0
+        gallery.index(ofPostID: selectedPostID) ?? 0
     }
 
     private var selectedBrowseTags: Set<String> {
@@ -65,6 +65,9 @@ struct PostGalleryViewer: View {
         .onDisappear {
             cancelFullImageLoad()
         }
+        .task(id: selectedPostID) {
+            await prefetchAdjacentPreviews(around: selectedIndex)
+        }
         .onAppear {
             guard let currentPost else {
                 onDismiss()
@@ -73,9 +76,6 @@ struct PostGalleryViewer: View {
             pageIndex = selectedIndex
             dismissBackgroundOpacity = 1
             videoMuted = true
-            if !currentPost.isVideo {
-                RemoteImageLoaderBridge.prefetch(currentPost.viewerURL)
-            }
             model.resolvePostTags(for: currentPost)
             requestFullQualityIfNeeded(for: currentPost)
             Task { await families.loadIfNeeded(post: currentPost) }
@@ -85,7 +85,7 @@ struct PostGalleryViewer: View {
         }
         .onChange(of: selectedPostID) { oldID, newID in
             guard oldID != newID else { return }
-            let index = posts.firstIndex(where: { $0.globalID == newID }) ?? pageIndex
+            let index = gallery.index(ofPostID: newID) ?? pageIndex
             if pageIndex != index {
                 pageIndex = index
             }
@@ -98,8 +98,8 @@ struct PostGalleryViewer: View {
                 selectedPostID = id
             }
         }
-        .onChange(of: posts.map(\.globalID)) { _, ids in
-            if let index = ids.firstIndex(of: selectedPostID), pageIndex != index {
+        .onChange(of: gallery.postsRevision) { _, _ in
+            if let index = gallery.index(ofPostID: selectedPostID), pageIndex != index {
                 pageIndex = index
             }
         }
@@ -208,11 +208,7 @@ struct PostGalleryViewer: View {
                 imageOverride: upgradedPostID == post.globalID ? upgradedImage : nil,
                 loadPriority: post.globalID == selectedPostID ? .high : .background,
                 isActive: post.globalID == selectedPostID,
-                isMuted: $videoMuted,
-                onImageLoaded: {
-                    guard post.globalID == selectedPostID else { return }
-                    prefetchAdjacentImages(around: selectedIndex)
-                }
+                isMuted: $videoMuted
             )
         }
         .zoomable(min: 1, max: 5)
@@ -241,6 +237,7 @@ struct PostGalleryViewer: View {
             }
         }
         .shouldLoadMore {
+            guard gallery.followsBrowseList else { return }
             Task {
                 await model.loadMorePostsIfNeeded(nearPostID: selectedPostID)
                 onPostsUpdated()
@@ -274,10 +271,6 @@ struct PostGalleryViewer: View {
             },
             onZoomChanged: { zoomed in
                 isZoomed = zoomed
-            },
-            onImageLoaded: { postID in
-                guard postID == selectedPostID else { return }
-                prefetchAdjacentImages(around: selectedIndex)
             },
             onFullImageProgress: { postID, progress in
                 guard postID == selectedPostID else { return }
@@ -335,18 +328,21 @@ struct PostGalleryViewer: View {
         videoMuted = true
         resetFullImageUpgradeState()
 
-        guard let post = posts.first(where: { $0.globalID == newPostID }) else {
+        guard let index = gallery.index(ofPostID: newPostID), posts.indices.contains(index) else {
             onDismiss()
             return
         }
+        let post = posts[index]
 
         model.resolvePostTags(for: post)
         requestFullQualityIfNeeded(for: post)
         Task { await families.loadIfNeeded(post: post) }
 
-        Task {
-            await model.loadMorePostsIfNeeded(nearPostID: post.globalID)
-            onPostsUpdated()
+        if gallery.followsBrowseList {
+            Task {
+                await model.loadMorePostsIfNeeded(nearPostID: post.globalID)
+                onPostsUpdated()
+            }
         }
     }
 
@@ -358,14 +354,18 @@ struct PostGalleryViewer: View {
         // macOS: MacGalleryPage handles auto-load via `autoLoadFullQuality`.
     }
 
-    private func prefetchAdjacentImages(around index: Int) {
-        for neighborIndex in [index - 1, index + 1] where posts.indices.contains(neighborIndex) {
-            let neighbor = posts[neighborIndex]
-            guard !neighbor.isVideo else { continue }
-            RemoteImageLoaderBridge.prefetch(
-                neighbor.viewerURL,
-                priority: .visible
-            )
+    private func prefetchAdjacentPreviews(around index: Int) async {
+        await withTaskGroup(of: Void.self) { group in
+            for neighbor in [index - 1, index + 1] where posts.indices.contains(neighbor) {
+                guard let url = posts[neighbor].previewURL else { continue }
+                group.addTask {
+                    _ = await RemoteImageLoaderBridge.load(
+                        url: url,
+                        priority: .background,
+                        maxPixelSize: RemoteImageLoaderDefaults.thumbnailPixelSize
+                    )
+                }
+            }
         }
     }
 
@@ -399,6 +399,7 @@ struct PostGalleryViewer: View {
 
             let image = await RemoteImageLoaderBridge.load(url: fileURL, priority: .high) { progress in
                 Task { @MainActor in
+                    guard selectedPostID == post.globalID, fullImageProgress != nil else { return }
                     fullImageProgress = progress
                 }
             }

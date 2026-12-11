@@ -23,7 +23,7 @@ final class DownloadStore {
     }
 
     struct Job: Identifiable, Equatable {
-        let id: String
+        let id = UUID()
         let post: BooruPost
         var destination: Destination
         var status: Status
@@ -58,30 +58,21 @@ final class DownloadStore {
         hideTask = nil
         allSucceeded = false
 
-        var resolvedDestination = destination
-        if case .directory(let url) = destination {
-            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-            resolvedDestination = .directory(url)
-        }
-
         var added: [Job] = []
         for post in posts {
-            let id = post.globalID
-            if activeIDs.contains(id) { continue }
-            activeIDs.insert(id)
-            if case .directory(let url) = resolvedDestination {
+            guard activeIDs.insert(post.globalID).inserted else { continue }
+            if case .directory(let url) = destination {
                 retainSecurityScope(for: url)
             }
             added.append(
                 Job(
-                    id: id,
                     post: post,
-                    destination: resolvedDestination,
+                    destination: destination,
                     status: .queued,
                     progress: 0,
                     error: nil,
                     destPath: {
-                        if case .directory(let url) = resolvedDestination {
+                        if case .directory(let url) = destination {
                             return url.appendingPathComponent(Self.fileName(for: post)).path
                         }
                         return nil
@@ -97,10 +88,10 @@ final class DownloadStore {
     func retryFailed() {
         var any = false
         for index in jobs.indices where jobs[index].status == .failed {
+            guard activeIDs.insert(jobs[index].post.globalID).inserted else { continue }
             if case .directory(let url) = jobs[index].destination {
                 retainSecurityScope(for: url)
             }
-            activeIDs.insert(jobs[index].id)
             jobs[index].status = .queued
             jobs[index].progress = 0
             jobs[index].error = nil
@@ -137,10 +128,9 @@ final class DownloadStore {
                 case .photos:
                     try await PostImageSaver.saveOriginalToPhotos(post: post)
                 case .directory:
-                    let data = try await PostImageSaver.originalImageData(for: post)
                     guard let destPath else { throw PostImageSaverError.missingImage }
                     let url = URL(fileURLWithPath: destPath)
-                    try data.write(to: url, options: .atomic)
+                    try await PostImageSaver.saveOriginal(post, to: url)
                 }
                 finish(jobID: jobID, success: true, error: nil)
             } catch {
@@ -149,11 +139,11 @@ final class DownloadStore {
         }
     }
 
-    private func finish(jobID: String, success: Bool, error: String?) {
+    private func finish(jobID: UUID, success: Bool, error: String?) {
         guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
         let destination = jobs[index].destination
         runningCount = max(0, runningCount - 1)
-        activeIDs.remove(jobID)
+        activeIDs.remove(jobs[index].post.globalID)
         if success {
             jobs[index].status = .done
             jobs[index].progress = 1
