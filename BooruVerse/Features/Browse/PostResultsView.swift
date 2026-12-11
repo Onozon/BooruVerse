@@ -484,14 +484,6 @@ struct PostResultsView: View {
                     }
                 }
             }
-        } else if model.needsMorePostsAction {
-            ContentUnavailableView {
-                Label(emptyStateTitle, systemImage: emptyStateIcon)
-            } description: {
-                Text(emptyStateDescription)
-            } actions: {
-                loadMoreButton
-            }
         } else {
             ContentUnavailableView {
                 Label {
@@ -502,6 +494,8 @@ struct PostResultsView: View {
                 }
             } description: {
                 Text(emptyStateDescription)
+            } actions: {
+                if model.needsMorePostsAction { loadMoreButton }
             }
         }
     }

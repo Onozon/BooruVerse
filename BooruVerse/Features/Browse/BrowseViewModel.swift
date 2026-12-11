@@ -555,7 +555,7 @@ final class BrowseViewModel {
 
             func enqueueNext() {
                 guard let (index, target) = pending.next() else { return }
-                group.addTaskUnlessCancelled {
+                _ = group.addTaskUnlessCancelled {
                     (index, try? await target.server.fetchPost(id: target.id))
                 }
             }
