@@ -1,0 +1,122 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      before:
+        description: Baseline commit or ref
+        type: string
+        default: '4cc59a303953f56805a4db4700a64f9da57c342c'
+      after:
+        description: Candidate commit or ref
+        type: string
+        default: '571493ac1c9eb1a3d142e8e547fca6791cc55a02'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: macOS (${{ matrix.revision }})
+    runs-on: macos-26
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # Compare the requested revisions on the push that installs this workflow, too.
+        revision: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.event.before == '571493ac1c9eb1a3d142e8e547fca6791cc55a02')) && fromJSON('["before", "after"]') || fromJSON('["current"]') }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+
+    steps:
+      - name: Check out shared test scheme
+        if: matrix.revision != 'current'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: ci-configuration
+          persist-credentials: false
+          sparse-checkout: BooruVerse.xcodeproj/xcshareddata/xcschemes
+
+      - name: Check out revision to test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.revision == 'before' && (inputs.before || '4cc59a303953f56805a4db4700a64f9da57c342c') || matrix.revision == 'after' && (inputs.after || '571493ac1c9eb1a3d142e8e547fca6791cc55a02') || github.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Install identical test scheme in both checkouts
+        if: matrix.revision != 'current'
+        shell: bash
+        working-directory: source
+        run: |
+          scheme=BooruVerse.xcodeproj/xcshareddata/xcschemes/BooruVerse.xcscheme
+          mkdir -p "$(dirname "$scheme")"
+          cp "../ci-configuration/$scheme" "$scheme"
+
+      - name: Build and run XCTest
+        shell: bash
+        working-directory: source
+        run: |
+          results="$RUNNER_TEMP/booruverse-results"
+          mkdir -p "$results"
+          {
+            git rev-parse HEAD
+            xcodebuild -version
+            sw_vers
+            uname -m
+            printf 'Runner image %s\n' "$ImageVersion"
+          } | tee "$results/environment.log"
+
+          settings=(
+            -project BooruVerse.xcodeproj
+            -scheme BooruVerse
+            -configuration Debug
+            -sdk macosx
+            -destination 'platform=macOS,arch=arm64'
+            -derivedDataPath "$RUNNER_TEMP/BooruVerseDerivedData"
+            -parallel-testing-enabled NO
+            CODE_SIGN_STYLE=Manual
+            CODE_SIGN_IDENTITY=-
+            DEVELOPMENT_TEAM=
+          )
+          xcodebuild "${settings[@]}" -resultBundlePath "$results/Build.xcresult" \
+            build-for-testing 2>&1 | tee "$results/build.log"
+          xcodebuild "${settings[@]}" -resultBundlePath "$results/Tests.xcresult" \
+            test-without-building 2>&1 | tee "$results/test.log"
+
+      - name: Summarize test results
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          REVISION: ${{ matrix.revision }}
+        run: |
+          results="$RUNNER_TEMP/booruverse-results"
+          {
+            printf '### macOS %s\n\n' "$REVISION"
+            if [[ -f "$results/environment.log" ]]; then
+              printf '\x60\x60\x60\n'
+              cat "$results/environment.log"
+              printf '\x60\x60\x60\n\n'
+            fi
+            if [[ -d "$results/Tests.xcresult" ]] && \
+              xcrun xcresulttool get test-results summary --path "$results/Tests.xcresult" > "$results/summary.json"; then
+              jq -r '"XCTest **\(.result)** — \(.passedTests) passed, \(.failedTests) failed, \(.skippedTests) skipped."' "$results/summary.json"
+              xcrun xcresulttool get test-results metrics --path "$results/Tests.xcresult" > "$results/metrics.json" || true
+              jq -e '.totalTestCount > 0' "$results/summary.json" > /dev/null
+            else
+              echo 'XCTest summary unavailable. See the job log and result bundle.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs and Xcode result bundles
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ matrix.revision }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/booruverse-results/
+          retention-days: 14
