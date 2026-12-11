@@ -7,7 +7,6 @@ struct GalleryPageImage: View {
     var imageOverride: PlatformImage?
     var fittedSize: CGSize?
     var loadPriority: RemoteImagePriority = .high
-    var onImageLoaded: (() -> Void)?
 
     @State private var platformImage: PlatformImage?
     @State private var failed = false
@@ -37,6 +36,11 @@ struct GalleryPageImage: View {
         .task(id: post.viewerURL?.absoluteString ?? post.globalID) {
             await load()
         }
+        .onChange(of: loadPriority) { _, priority in
+            if priority == .high {
+                RemoteImageLoaderBridge.boostPriority(for: post.viewerURL, to: .high, maxPixelSize: nil)
+            }
+        }
     }
 
     private func load() async {
@@ -48,21 +52,25 @@ struct GalleryPageImage: View {
         }
 
         if let cached = await RemoteImageLoaderBridge.cachedImage(for: url) {
+            guard !Task.isCancelled else { return }
             platformImage = cached
-            onImageLoaded?()
             return
         }
 
-        if platformImage == nil {
-            // keep previous frame while loading a new URL only when empty
+        if let preview = await RemoteImageLoaderBridge.cachedImage(
+            for: post.previewURL,
+            maxPixelSize: RemoteImageLoaderDefaults.thumbnailPixelSize
+        ) {
+            guard !Task.isCancelled else { return }
+            platformImage = preview
         }
 
-        guard let image = await RemoteImageLoaderBridge.load(url: url, priority: loadPriority) else {
-            failed = true
-            return
+        let image = await RemoteImageLoaderBridge.load(url: url, priority: loadPriority)
+        guard !Task.isCancelled else { return }
+        if let image {
+            platformImage = image
+        } else {
+            failed = platformImage == nil
         }
-
-        platformImage = image
-        onImageLoaded?()
     }
 }

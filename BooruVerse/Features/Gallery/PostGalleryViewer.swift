@@ -57,6 +57,9 @@ struct PostGalleryViewer: View {
         .onDisappear {
             cancelFullImageLoad()
         }
+        .task(id: selectedPostID) {
+            await prefetchAdjacentPreviews(around: selectedIndex)
+        }
         .onAppear {
             guard let currentPost else {
                 onDismiss()
@@ -64,7 +67,6 @@ struct PostGalleryViewer: View {
             }
             pageIndex = selectedIndex
             dismissBackgroundOpacity = 1
-            RemoteImageLoaderBridge.prefetch(currentPost.viewerURL)
             model.resolvePostTags(for: currentPost)
             requestFullQualityIfNeeded(for: currentPost)
 #if os(macOS)
@@ -185,11 +187,7 @@ struct PostGalleryViewer: View {
             GalleryPageImage(
                 post: post,
                 imageOverride: upgradedPostID == post.globalID ? upgradedImage : nil,
-                loadPriority: post.globalID == selectedPostID ? .high : .background,
-                onImageLoaded: {
-                    guard post.globalID == selectedPostID else { return }
-                    prefetchAdjacentImages(around: selectedIndex)
-                }
+                loadPriority: post.globalID == selectedPostID ? .high : .background
             )
         }
         .zoomable(min: 1, max: 5)
@@ -250,10 +248,6 @@ struct PostGalleryViewer: View {
             },
             onZoomChanged: { zoomed in
                 isZoomed = zoomed
-            },
-            onImageLoaded: { postID in
-                guard postID == selectedPostID else { return }
-                prefetchAdjacentImages(around: selectedIndex)
             },
             onFullImageProgress: { postID, progress in
                 guard postID == selectedPostID else { return }
@@ -343,12 +337,18 @@ struct PostGalleryViewer: View {
         // macOS: MacGalleryPage handles auto-load via `autoLoadFullQuality`.
     }
 
-    private func prefetchAdjacentImages(around index: Int) {
-        for neighborIndex in [index - 1, index + 1] where posts.indices.contains(neighborIndex) {
-            RemoteImageLoaderBridge.prefetch(
-                posts[neighborIndex].viewerURL,
-                priority: .visible
-            )
+    private func prefetchAdjacentPreviews(around index: Int) async {
+        await withTaskGroup(of: Void.self) { group in
+            for neighbor in [index - 1, index + 1] where posts.indices.contains(neighbor) {
+                guard let url = posts[neighbor].previewURL else { continue }
+                group.addTask {
+                    _ = await RemoteImageLoaderBridge.load(
+                        url: url,
+                        priority: .background,
+                        maxPixelSize: RemoteImageLoaderDefaults.thumbnailPixelSize
+                    )
+                }
+            }
         }
     }
 
@@ -381,6 +381,7 @@ struct PostGalleryViewer: View {
 
             let image = await RemoteImageLoaderBridge.load(url: fileURL, priority: .high) { progress in
                 Task { @MainActor in
+                    guard selectedPostID == post.globalID, fullImageProgress != nil else { return }
                     fullImageProgress = progress
                 }
             }

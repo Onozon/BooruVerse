@@ -8,7 +8,18 @@ final class TagIndexStore {
     private(set) var cachedCounts: [String: Int] = [:]
     private(set) var revision = 0
 
-    private var typesBySite: [String: [String: BooruTagType]] = [:]
+    @ObservationIgnored private var typesBySite: [String: [String: BooruTagType]] = [:]
+    @ObservationIgnored private var loadedSites: Set<String> = []
+    @ObservationIgnored private var pendingReads: [String: Task<[String: BooruTagType], Never>] = [:]
+    @ObservationIgnored private var pendingWrites: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var dirtySites: Set<String> = []
+    @ObservationIgnored private var backoffBySite: [String: MissingTags] = [:]
+    private let disk = TagIndexDisk()
+
+    private struct MissingTags {
+        let retryAt: Date
+        var names: Set<String> = []
+    }
 
     private init() {}
 
@@ -17,24 +28,36 @@ final class TagIndexStore {
     }
 
     func type(for name: String, siteID: String) -> BooruTagType? {
-        typesBySite[siteID]?[name]
+        _ = revision
+        return typesBySite[siteID]?[name]
     }
 
-    func loadCache(siteID: String) {
-        guard typesBySite[siteID] == nil else { return }
-        loadFromDisk(siteID: siteID)
+    func loadCache(siteID: String) async {
+        guard !loadedSites.contains(siteID) else { return }
+        let task = pendingReads[siteID] ?? Task { await disk.load(siteID: siteID) }
+        pendingReads[siteID] = task
+        let tags = await task.value
+        guard loadedSites.insert(siteID).inserted else { return }
+        pendingReads[siteID] = nil
+        guard !tags.isEmpty else { return }
+
+        // Preserve tags returned by the network while the cache was loading.
+        typesBySite[siteID, default: [:]].merge(tags) { current, _ in current }
+        cachedCounts[siteID] = typesBySite[siteID]?.count
+        revision += 1
     }
 
     func merge(_ tags: [BooruTag], siteID: String) {
-        guard !tags.isEmpty else { return }
-
-        var map = typesBySite[siteID] ?? [:]
+        var changed = false
         for tag in tags where !tag.name.isEmpty {
-            map[tag.name] = tag.type
+            guard typesBySite[siteID]?[tag.name] != tag.type else { continue }
+            typesBySite[siteID, default: [:]][tag.name] = tag.type
+            changed = true
         }
-        typesBySite[siteID] = map
-        cachedCounts[siteID] = map.count
+        guard changed else { return }
+        cachedCounts[siteID] = typesBySite[siteID]?.count
         revision += 1
+        scheduleSave(siteID: siteID)
     }
 
     func resolveMissing(
@@ -43,71 +66,93 @@ final class TagIndexStore {
         siteID: String,
         onUpdate: (@MainActor () -> Void)? = nil
     ) async {
-        let missing = Array(Set(names)).filter { name in
-            !name.isEmpty && type(for: name, siteID: siteID) == nil
+        let now = Date()
+        if let backoff = backoffBySite[siteID], backoff.retryAt <= now {
+            backoffBySite[siteID] = nil
+        }
+        let recentMisses = backoffBySite[siteID]?.names ?? []
+        let missing = Set(names).filter { name in
+            !name.isEmpty && typesBySite[siteID]?[name] == nil && !recentMisses.contains(name)
         }
         guard !missing.isEmpty else { return }
 
-        let fetched = await site.fetchTagTypes(for: missing, onBatch: onUpdate)
+        let fetched = await site.fetchTagTypes(for: Array(missing), onBatch: onUpdate)
         merge(fetched, siteID: siteID)
+        guard !Task.isCancelled else { return }
         onUpdate?()
 
-        let resolved = Set(fetched.map(\.name))
-        let notFound = missing.filter { !resolved.contains($0) }
-        if !notFound.isEmpty {
-            merge(
-                notFound.map { BooruTag(name: $0, postCount: 0, type: .general) },
-                siteID: siteID
-            )
-            AppDebug.log("TagIndex", "cached \(notFound.count) unknown tags as general")
-            onUpdate?()
+        let stillMissing = missing.filter { typesBySite[siteID]?[$0] == nil }
+        if !stillMissing.isEmpty {
+            // An empty result can also mean a temporary network error.
+            let now = Date()
+            if (backoffBySite[siteID]?.retryAt ?? .distantPast) <= now {
+                backoffBySite[siteID] = MissingTags(retryAt: now.addingTimeInterval(30))
+            }
+            backoffBySite[siteID]?.names.formUnion(stillMissing)
         }
-
-        saveToDisk(siteID: siteID)
     }
 
-    private func loadFromDisk(siteID: String) {
-        let url = cacheURL(siteID: siteID)
-        guard let data = try? Data(contentsOf: url),
+    private func scheduleSave(siteID: String) {
+        dirtySites.insert(siteID)
+        guard pendingWrites[siteID] == nil else { return }
+        pendingWrites[siteID] = Task {
+            await loadCache(siteID: siteID)
+            while dirtySites.contains(siteID) {
+                try? await Task.sleep(for: .milliseconds(500))
+                dirtySites.remove(siteID)
+                if let tags = typesBySite[siteID] {
+                    await disk.save(tags, siteID: siteID)
+                }
+            }
+            pendingWrites[siteID] = nil
+        }
+    }
+}
+
+private actor TagIndexDisk {
+    func load(siteID: String) -> [String: BooruTagType] {
+        guard let url = cacheURL(siteID: siteID),
+              let data = try? Data(contentsOf: url),
               let file = try? JSONDecoder().decode(TagIndexFile.self, from: data),
               file.siteID == siteID else {
-            return
+            return [:]
         }
 
         var map: [String: BooruTagType] = [:]
         for (name, raw) in file.tags where !name.isEmpty {
-            map[name] = BooruTagType(moebooruRaw: raw)
+            let type = BooruTagType(moebooruRaw: raw)
+            // Old files mixed actual general tags with failed lookups.
+            if file.formatVersion != nil || type != .general {
+                map[name] = type
+            }
         }
-        typesBySite[siteID] = map
-        cachedCounts[siteID] = map.count
-        revision += 1
-        AppDebug.log("TagIndex", "loaded \(map.count) tags from cache")
+        return map
     }
 
-    private func saveToDisk(siteID: String) {
-        guard let map = typesBySite[siteID], !map.isEmpty else { return }
-
+    func save(_ tags: [String: BooruTagType], siteID: String) {
+        guard let url = cacheURL(siteID: siteID) else { return }
         let file = TagIndexFile(
             siteID: siteID,
             savedAt: Date(),
-            tags: Dictionary(uniqueKeysWithValues: map.map { ($0.key, $0.value.rawValue) })
+            tags: tags.mapValues(\.rawValue),
+            formatVersion: 2
         )
 
-        let url = cacheURL(siteID: siteID)
         guard let data = try? JSONEncoder().encode(file) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: url, options: .atomic)
     }
 
-    private func cacheURL(siteID: String) -> URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    private func cacheURL(siteID: String) -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("BooruVerse/tag-index", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        return base.appendingPathComponent("\(siteID).json")
+            .appendingPathComponent("\(siteID).json")
     }
 }
 
-private struct TagIndexFile: Codable {
+nonisolated private struct TagIndexFile: Codable {
     let siteID: String
     let savedAt: Date
     let tags: [String: Int]
+    let formatVersion: Int?
 }

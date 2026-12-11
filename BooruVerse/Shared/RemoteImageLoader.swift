@@ -18,10 +18,6 @@ enum RemoteImagePriority: Int, Sendable, Comparable {
     nonisolated static func < (lhs: Self, rhs: Self) -> Bool {
         lhs.rawValue < rhs.rawValue
     }
-
-    nonisolated func raised(to other: Self) -> Self {
-        Self(rawValue: max(rawValue, other.rawValue)) ?? self
-    }
 }
 
 nonisolated enum RemoteImageLoaderDefaults {
@@ -67,36 +63,22 @@ actor RemoteImageLoader {
 
     private let maxConcurrentDownloads = 6
 
-    private var downloadTasks: [String: DownloadTaskRecord] = [:]
-    /// Callers currently awaiting a given download key. When the last one leaves, in-flight work can be cancelled.
-    private var loadWaiters: [String: Set<UUID>] = [:]
-    private var slotWaiters: [String: [SlotWaiter]] = [:]
-    private var slotQueue: [SlotRequest] = []
-    private var activeSlotKeys: Set<String> = []
-    private var slotSequence: UInt64 = 0
-    private var prefetchingKeys: Set<String> = []
+    private var requests: [String: DownloadRequest] = [:]
+    private var pendingKeys: [String] = []
+    private var activeDownloads = 0
 
-    private struct DownloadTaskRecord {
-        let id: UUID
-        let task: Task<PlatformImage?, Never>
-    }
-
-    private struct SlotRequest: Comparable {
-        let key: String
+    private struct DownloadRequest {
+        let id = UUID()
+        let url: URL
+        let maxPixelSize: Int?
         var priority: RemoteImagePriority
-        var sequence: UInt64
-
-        static func < (lhs: Self, rhs: Self) -> Bool {
-            if lhs.priority.rawValue != rhs.priority.rawValue {
-                return lhs.priority.rawValue < rhs.priority.rawValue
-            }
-            return lhs.sequence < rhs.sequence
-        }
+        var waiters: [UUID: DownloadWaiter]
+        var task: Task<Void, Never>?
     }
 
-    private struct SlotWaiter {
-        let id: UUID
-        let continuation: CheckedContinuation<Void, Never>
+    private struct DownloadWaiter {
+        let continuation: CheckedContinuation<PlatformImage?, Never>
+        let progressHandler: (@Sendable (Double) -> Void)?
     }
 
     func evict(url: URL?) {
@@ -104,7 +86,7 @@ actor RemoteImageLoader {
         let fullKey = cacheKey(for: url, maxPixelSize: nil)
         fullCache.removeObject(forKey: fullKey)
         previewCache.removeObject(forKey: cacheKey(for: url, maxPixelSize: RemoteImageLoaderDefaults.thumbnailPixelSize))
-        previewCache.removeObject(forKey: cacheKey(for: url, maxPixelSize: RemoteImageLoaderDefaults.feedFullPixelSize))
+        fullCache.removeObject(forKey: cacheKey(for: url, maxPixelSize: RemoteImageLoaderDefaults.feedFullPixelSize))
         previewCache.removeObject(forKey: fullKey)
     }
 
@@ -126,34 +108,11 @@ actor RemoteImageLoader {
         return previewCache.object(forKey: key)?.image
     }
 
-    nonisolated func prefetch(_ url: URL?, priority: RemoteImagePriority = .background, maxPixelSize: Int? = RemoteImageLoaderDefaults.thumbnailPixelSize) {
-        guard let url else { return }
-        Task {
-            await self.prefetchIfNeeded(url: url, priority: priority, maxPixelSize: maxPixelSize)
-        }
-    }
-
-    private func prefetchIfNeeded(url: URL, priority: RemoteImagePriority, maxPixelSize: Int?) async {
-        let key = taskKey(for: url, maxPixelSize: maxPixelSize)
-        if cachedImage(for: url, maxPixelSize: maxPixelSize) != nil { return }
-        if downloadTasks[key] != nil { return }
-        if prefetchingKeys.contains(key) { return }
-
-        prefetchingKeys.insert(key)
-        defer { prefetchingKeys.remove(key) }
-
-        _ = await load(url: url, priority: priority, maxPixelSize: maxPixelSize)
-    }
-
-    func boostPriority(for url: URL?, to priority: RemoteImagePriority = .visible, maxPixelSize: Int? = nil) {
+    func boostPriority(for url: URL?, to priority: RemoteImagePriority, maxPixelSize: Int?) {
         guard let url else { return }
         let key = taskKey(for: url, maxPixelSize: maxPixelSize)
-        guard let index = slotQueue.firstIndex(where: { $0.key == key }) else { return }
-
-        slotQueue[index].priority = slotQueue[index].priority.raised(to: priority)
-        slotQueue[index].sequence = nextSlotSequence()
-        slotQueue.sort(by: >)
-        grantSlotsIfNeeded()
+        guard let currentPriority = requests[key]?.priority, currentPriority < priority else { return }
+        requests[key]?.priority = priority
     }
 
     func load(
@@ -162,137 +121,99 @@ actor RemoteImageLoader {
         maxPixelSize: Int? = nil,
         progressHandler: (@Sendable (Double) -> Void)? = nil
     ) async -> PlatformImage? {
+        guard !Task.isCancelled else { return nil }
+        if let cached = cachedImage(for: url, maxPixelSize: maxPixelSize) {
+            GalleryDebug.log("cache hit", url: url)
+            return cached
+        }
+
         let key = taskKey(for: url, maxPixelSize: maxPixelSize)
-        let storageKey = cacheKey(for: url, maxPixelSize: maxPixelSize)
-
-        if let cached = cachedImage(for: url, maxPixelSize: maxPixelSize) {
-            GalleryDebug.log("cache hit", url: url)
-            return cached
-        }
-
         let waiterID = UUID()
-        registerLoadWaiter(key: key, id: waiterID)
-        // Full / feed-upgrade loads cancel when the last waiter scrolls away.
-        // Small preview thumbs finish in the background so scroll-back stays snappy.
-        let cancelWhenAbandoned = isFullQuality(maxPixelSize)
-
-        return await withTaskCancellationHandler {
-            let result = await self.awaitDownload(
-                url: url,
-                key: key,
-                storageKey: storageKey,
-                priority: priority,
-                maxPixelSize: maxPixelSize,
-                progressHandler: progressHandler
-            )
-            self.unregisterLoadWaiter(key: key, id: waiterID, cancelIfAbandoned: false)
-            return result
-        } onCancel: {
-            Task {
-                await self.unregisterLoadWaiter(
-                    key: key,
-                    id: waiterID,
-                    cancelIfAbandoned: cancelWhenAbandoned
-                )
-            }
-        }
-    }
-
-    private func awaitDownload(
-        url: URL,
-        key: String,
-        storageKey: NSString,
-        priority: RemoteImagePriority,
-        maxPixelSize: Int?,
-        progressHandler: (@Sendable (Double) -> Void)?
-    ) async -> PlatformImage? {
-        if let cached = cachedImage(for: url, maxPixelSize: maxPixelSize) {
-            GalleryDebug.log("cache hit", url: url)
-            return cached
-        }
-
-        if let existing = downloadTasks[key] {
-            GalleryDebug.log("await in-flight", url: url)
-            return await existing.task.value
-        }
-
-        let taskID = UUID()
-        let task = Task<PlatformImage?, Never>(priority: .userInitiated) {
-            await self.performDownload(
-                url: url,
-                key: key,
-                storageKey: storageKey,
-                priority: priority,
-                maxPixelSize: maxPixelSize,
-                progressHandler: progressHandler
-            )
-        }
-        downloadTasks[key] = DownloadTaskRecord(id: taskID, task: task)
-
-        let result = await task.value
-        if downloadTasks[key]?.id == taskID {
-            downloadTasks[key] = nil
-        }
-
-        if let result {
-            store(result, forKey: storageKey, maxPixelSize: maxPixelSize)
-            GalleryDebug.log("download ok", url: url)
-        } else if Task.isCancelled {
-            GalleryDebug.log("download cancelled", url: url)
-        } else {
-            GalleryDebug.log("download failed", url: url)
-        }
-
-        return result
-    }
-
-    private func registerLoadWaiter(key: String, id: UUID) {
-        loadWaiters[key, default: []].insert(id)
-    }
-
-    private func unregisterLoadWaiter(key: String, id: UUID, cancelIfAbandoned: Bool) {
-        guard var waiters = loadWaiters[key] else { return }
-        waiters.remove(id)
-        if waiters.isEmpty {
-            loadWaiters[key] = nil
-            if cancelIfAbandoned {
-                if let record = downloadTasks[key] {
-                    GalleryDebug.log("abandon cancel key=\(key)")
-                    record.task.cancel()
+        let result: PlatformImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: nil)
+                    return
                 }
-                slotQueue.removeAll { $0.key == key }
+
+                let waiter = DownloadWaiter(continuation: continuation, progressHandler: progressHandler)
+                if let request = requests[key] {
+                    requests[key]?.waiters[waiterID] = waiter
+                    boostPriority(for: url, to: priority, maxPixelSize: maxPixelSize)
+                    if request.task != nil {
+                        progressHandler?(0.05)
+                    }
+                } else {
+                    requests[key] = DownloadRequest(
+                        url: url, maxPixelSize: maxPixelSize, priority: priority, waiters: [waiterID: waiter]
+                    )
+                    pendingKeys.append(key)
+                    startDownloads()
+                }
             }
-        } else {
-            loadWaiters[key] = waiters
+        } onCancel: {
+            Task { await self.cancelWaiter(key: key, id: waiterID) }
+        }
+        return Task.isCancelled ? nil : result
+    }
+
+    private func cancelWaiter(key: String, id: UUID) {
+        guard let waiter = requests[key]?.waiters.removeValue(forKey: id) else { return }
+        if let request = requests[key], request.waiters.isEmpty {
+            requests[key] = nil
+            if let task = request.task {
+                task.cancel()
+            } else {
+                pendingKeys.removeAll { $0 == key }
+            }
+        }
+        waiter.continuation.resume(returning: nil)
+    }
+
+    private func startDownloads() {
+        while activeDownloads < maxConcurrentDownloads, !pendingKeys.isEmpty {
+            // Prefer visible work and preserve enqueue order within each priority.
+            var nextIndex = pendingKeys.startIndex
+            for index in pendingKeys.indices {
+                let priority = requests[pendingKeys[index]]?.priority ?? .background
+                let nextPriority = requests[pendingKeys[nextIndex]]?.priority ?? .background
+                if priority > nextPriority {
+                    nextIndex = index
+                }
+            }
+            let key = pendingKeys.remove(at: nextIndex)
+            guard let request = requests[key] else { continue }
+
+            let id = request.id
+            let url = request.url
+            let maxPixelSize = request.maxPixelSize
+            activeDownloads += 1
+            for waiter in request.waiters.values {
+                waiter.progressHandler?(0.05)
+            }
+            requests[key]?.task = Task(priority: request.priority == .background ? .utility : .userInitiated) {
+                let image = await Self.downloadAndDecode(from: url, maxPixelSize: maxPixelSize)
+                self.finishDownload(key: key, id: id, image: image)
+            }
         }
     }
 
-    private func performDownload(
-        url: URL,
-        key: String,
-        storageKey: NSString,
-        priority: RemoteImagePriority,
-        maxPixelSize: Int?,
-        progressHandler: (@Sendable (Double) -> Void)?
-    ) async -> PlatformImage? {
-        if Task.isCancelled { return nil }
+    private func finishDownload(key: String, id: UUID, image: PlatformImage?) {
+        activeDownloads -= 1
+        defer { startDownloads() }
 
-        await acquireSlot(key: key, priority: priority)
-
-        defer { releaseSlot(key: key) }
-
-        if Task.isCancelled { return nil }
-
-        if let cached = cachedImage(for: url, maxPixelSize: maxPixelSize) {
-            return cached
+        // A cancelled request can finish after a new request for the same image has arrived.
+        guard let request = requests[key], request.id == id else { return }
+        requests[key] = nil
+        if let image {
+            store(image, forKey: key as NSString, maxPixelSize: request.maxPixelSize)
+            GalleryDebug.log("download ok", url: request.url)
+        } else {
+            GalleryDebug.log("download failed", url: request.url)
         }
-
-        GalleryDebug.log("download start", url: url)
-        return await Self.downloadAndDecode(
-            from: url,
-            maxPixelSize: maxPixelSize,
-            progressHandler: progressHandler
-        )
+        for waiter in request.waiters.values {
+            waiter.continuation.resume(returning: image)
+        }
     }
 
     private func store(_ image: PlatformImage, forKey key: NSString, maxPixelSize: Int?) {
@@ -310,10 +231,7 @@ actor RemoteImageLoader {
     }
 
     private func cacheKey(for url: URL, maxPixelSize: Int?) -> NSString {
-        if let maxPixelSize {
-            return "\(url.absoluteString)|thumb\(maxPixelSize)" as NSString
-        }
-        return url.absoluteString as NSString
+        taskKey(for: url, maxPixelSize: maxPixelSize) as NSString
     }
 
     private func taskKey(for url: URL, maxPixelSize: Int?) -> String {
@@ -323,89 +241,9 @@ actor RemoteImageLoader {
         return url.absoluteString
     }
 
-    private func acquireSlot(key: String, priority: RemoteImagePriority) async {
-        if activeSlotKeys.contains(key) { return }
-
-        if activeSlotKeys.count < maxConcurrentDownloads {
-            activeSlotKeys.insert(key)
-            return
-        }
-
-        let waiterID = UUID()
-
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                enqueueSlotRequest(key: key, priority: priority)
-                slotWaiters[key, default: []].append(
-                    SlotWaiter(id: waiterID, continuation: continuation)
-                )
-                grantSlotsIfNeeded()
-            }
-        } onCancel: {
-            Task { await self.cancelSlotWait(for: key, waiterID: waiterID) }
-        }
-    }
-
-    private func enqueueSlotRequest(key: String, priority: RemoteImagePriority) {
-        if let index = slotQueue.firstIndex(where: { $0.key == key }) {
-            slotQueue[index].priority = slotQueue[index].priority.raised(to: priority)
-            slotQueue[index].sequence = nextSlotSequence()
-        } else {
-            slotQueue.append(
-                SlotRequest(key: key, priority: priority, sequence: nextSlotSequence())
-            )
-        }
-        slotQueue.sort(by: >)
-    }
-
-    private func cancelSlotWait(for key: String, waiterID: UUID) {
-        guard var waiters = slotWaiters[key],
-              let index = waiters.firstIndex(where: { $0.id == waiterID }) else { return }
-
-        let waiter = waiters.remove(at: index)
-        if waiters.isEmpty {
-            slotWaiters[key] = nil
-        } else {
-            slotWaiters[key] = waiters
-        }
-
-        if !activeSlotKeys.contains(key) {
-            slotQueue.removeAll { $0.key == key }
-        }
-
-        waiter.continuation.resume()
-    }
-
-    private func releaseSlot(key: String) {
-        activeSlotKeys.remove(key)
-        grantSlotsIfNeeded()
-    }
-
-    private func grantSlotsIfNeeded() {
-        while activeSlotKeys.count < maxConcurrentDownloads {
-            guard let index = slotQueue.firstIndex(where: { !(slotWaiters[$0.key]?.isEmpty ?? true) }) else {
-                break
-            }
-
-            let next = slotQueue.remove(at: index)
-            activeSlotKeys.insert(next.key)
-
-            let waiters = slotWaiters.removeValue(forKey: next.key) ?? []
-            for waiter in waiters {
-                waiter.continuation.resume()
-            }
-        }
-    }
-
-    private func nextSlotSequence() -> UInt64 {
-        slotSequence += 1
-        return slotSequence
-    }
-
     private static func downloadAndDecode(
         from url: URL,
-        maxPixelSize: Int?,
-        progressHandler: (@Sendable (Double) -> Void)?
+        maxPixelSize: Int?
     ) async -> PlatformImage? {
         var request = URLRequest(url: url)
         request.setValue("BooruVerse/1.0", forHTTPHeaderField: "User-Agent")
@@ -415,22 +253,16 @@ actor RemoteImageLoader {
             request.setValue("\(scheme)://\(host)/", forHTTPHeaderField: "Referer")
         }
 
-        let data: Data
-        if progressHandler == nil {
-            guard let fetched = await fetchDataWithRetry(request: request) else {
-                return nil
-            }
-            data = fetched
-        } else {
-            guard let downloaded = await downloadWithProgress(request: request, progressHandler: progressHandler) else {
-                return nil
-            }
-            data = downloaded
+        guard let data = await fetchDataWithRetry(request: request), !Task.isCancelled else { return nil }
+        let decode = Task.detached(priority: .utility) { () -> PlatformImage? in
+            guard !Task.isCancelled else { return nil }
+            return Self.decodeImageData(data, maxPixelSize: maxPixelSize)
         }
-
-        return await Task.detached(priority: .utility) {
-            Self.decodeImageData(data, maxPixelSize: maxPixelSize)
-        }.value
+        return await withTaskCancellationHandler {
+            await decode.value
+        } onCancel: {
+            decode.cancel()
+        }
     }
 
     /// Fetches image data, retrying once on transient network errors (timeouts, dropped
@@ -469,32 +301,10 @@ actor RemoteImageLoader {
         }
     }
 
-    private static func downloadWithProgress(
-        request: URLRequest,
-        progressHandler: (@Sendable (Double) -> Void)?
-    ) async -> Data? {
-        // Avoid URLSession.AsyncBytes byte-at-a-time iteration — on large originals
-        // that burns CPU with one async suspension per byte. Use a buffered download instead.
-        do {
-            progressHandler?(0.05)
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return nil
-            }
-            if Task.isCancelled { return nil }
-            progressHandler?(1)
-            return data
-        } catch is CancellationError {
-            return nil
-        } catch {
-            return nil
-        }
-    }
-
     private static func decodeImageData(_ data: Data, maxPixelSize: Int?) -> PlatformImage? {
         guard data.count > 64 else { return nil }
 
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: true]
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
             return nil
         }
@@ -509,7 +319,7 @@ actor RemoteImageLoader {
             if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
                 let pixelWidth = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
                 let pixelHeight = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
-                shouldDownsample = max(pixelWidth, pixelHeight) > maxPixelSize
+                shouldDownsample = pixelWidth <= 0 || pixelHeight <= 0 || max(pixelWidth, pixelHeight) > maxPixelSize
             } else {
                 // Unknown dimensions: fall back to downsampling to bound memory.
                 shouldDownsample = true
@@ -529,6 +339,7 @@ actor RemoteImageLoader {
             if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
                 return platformImage(from: thumbnail)
             }
+            return nil
         }
 
         let decodeOptions: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
@@ -613,14 +424,6 @@ enum RemoteImageLoaderBridge {
             maxPixelSize: maxPixelSize,
             progressHandler: progress
         )
-    }
-
-    nonisolated static func prefetch(
-        _ url: URL?,
-        priority: RemoteImagePriority = .background,
-        maxPixelSize: Int? = RemoteImageLoaderDefaults.thumbnailPixelSize
-    ) {
-        RemoteImageLoader.shared.prefetch(url, priority: priority, maxPixelSize: maxPixelSize)
     }
 
     nonisolated static func boostPriority(

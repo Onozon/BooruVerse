@@ -136,4 +136,29 @@ final class PersonalFeedAggregator {
             return lhs.globalID > rhs.globalID
         }
     }
+
+    /// Merges two batches already sorted by `recencySort`.
+    nonisolated static func mergeByRecency(_ current: [BooruPost], _ incoming: [BooruPost]) -> [BooruPost] {
+        guard !current.isEmpty else { return incoming }
+        guard let last = current.last, let first = incoming.first, recencySort(first, last) else {
+            return current + incoming
+        }
+
+        var result: [BooruPost] = []
+        result.reserveCapacity(current.count + incoming.count)
+        var currentIndex = 0
+        var incomingIndex = 0
+        while currentIndex < current.count, incomingIndex < incoming.count {
+            if recencySort(incoming[incomingIndex], current[currentIndex]) {
+                result.append(incoming[incomingIndex])
+                incomingIndex += 1
+            } else {
+                result.append(current[currentIndex])
+                currentIndex += 1
+            }
+        }
+        result.append(contentsOf: current[currentIndex...])
+        result.append(contentsOf: incoming[incomingIndex...])
+        return result
+    }
 }

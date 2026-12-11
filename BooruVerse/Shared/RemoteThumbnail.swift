@@ -8,6 +8,12 @@ struct RemoteThumbnail: View {
 
     @State private var image: Image?
     @State private var failed = false
+    @State private var loadedRequest: Request?
+
+    private struct Request: Hashable, Sendable {
+        let url: URL?
+        let maxPixelSize: Int?
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -19,11 +25,11 @@ struct RemoteThumbnail: View {
             ZStack {
                 Color.gray.opacity(0.12)
 
-                if let image, hasValidSize {
+                if let image, loadedRequest == loadTaskID, hasValidSize {
                     image
                         .resizable()
                         .modifier(ThumbnailScaleMode(contentMode: contentMode))
-                } else if failed {
+                } else if failed, loadedRequest == loadTaskID {
                     Image(systemName: "photo")
                         .foregroundStyle(.tertiary)
                 }
@@ -32,36 +38,30 @@ struct RemoteThumbnail: View {
             .clipped()
         }
         .task(id: loadTaskID) {
-            RemoteImageLoaderBridge.boostPriority(for: url, maxPixelSize: maxPixelSize)
             await load()
         }
     }
 
-    private var loadTaskID: String {
-        "\(url?.absoluteString ?? "nil")-\(maxPixelSize.map(String.init) ?? "full")"
+    private var loadTaskID: Request {
+        Request(url: url, maxPixelSize: maxPixelSize)
     }
 
     private func load() async {
+        let request = loadTaskID
+        if loadedRequest != request {
+            image = nil
+            loadedRequest = request
+        }
         failed = false
 
-        guard let url else {
-            image = nil
+        guard let url = request.url else {
             failed = true
             return
         }
 
-        if let cached = await RemoteImageLoaderBridge.cachedImage(for: url, maxPixelSize: maxPixelSize) {
-            image = cached.swiftUIImage
-            return
-        }
-
-        // Don't clear an existing bitmap before fetch — LazyVStack recycle + task restart
-        // otherwise flashes gray on every scroll pass.
-        if let loaded = await RemoteImageLoaderBridge.load(
-            url: url,
-            priority: .visible,
-            maxPixelSize: maxPixelSize
-        ) {
+        let loaded = await RemoteImageLoaderBridge.load(url: url, maxPixelSize: request.maxPixelSize)
+        guard !Task.isCancelled else { return }
+        if let loaded {
             image = loaded.swiftUIImage
         } else if image == nil {
             failed = true
@@ -83,6 +83,15 @@ struct ProgressiveRemoteImage: View {
     @State private var image: Image?
     @State private var failed = false
     @State private var hasViewerQuality = false
+    @State private var loadedRequest: Request?
+
+    private struct Request: Hashable, Sendable {
+        let previewURL: URL?
+        let viewerURL: URL?
+        let upgradesToViewer: Bool
+        let previewMaxPixelSize: Int?
+        let feedFullMaxPixelSize: Int?
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -91,11 +100,11 @@ struct ProgressiveRemoteImage: View {
             ZStack {
                 Color.gray.opacity(0.12)
 
-                if let image, hasValidSize {
+                if let image, loadedRequest == loadTaskID, hasValidSize {
                     image
                         .resizable()
                         .modifier(ThumbnailScaleMode(contentMode: contentMode))
-                } else if failed {
+                } else if failed, loadedRequest == loadTaskID {
                     Image(systemName: "photo")
                         .foregroundStyle(.tertiary)
                 }
@@ -108,15 +117,25 @@ struct ProgressiveRemoteImage: View {
         }
     }
 
-    private var loadTaskID: String {
-        let preview = previewURL?.absoluteString ?? "nil"
-        let viewer = viewerURL?.absoluteString ?? "nil"
-        return "\(preview)|\(viewer)|upgrade=\(upgradesToViewer)|full=\(feedFullMaxPixelSize.map(String.init) ?? "nil")"
+    private var loadTaskID: Request {
+        Request(
+            previewURL: previewURL,
+            viewerURL: viewerURL,
+            upgradesToViewer: upgradesToViewer,
+            previewMaxPixelSize: previewMaxPixelSize,
+            feedFullMaxPixelSize: feedFullMaxPixelSize
+        )
     }
 
     private func loadPipeline() async {
+        let request = loadTaskID
+        if loadedRequest != request {
+            loadedRequest = request
+            image = nil
+            hasViewerQuality = false
+        }
         failed = false
-        hasViewerQuality = false
+        guard !hasViewerQuality else { return }
 
         // Prefer cached feed-full quality when reappearing on screen.
         if upgradesToViewer,
@@ -126,80 +145,33 @@ struct ProgressiveRemoteImage: View {
                maxPixelSize: feedFullMaxPixelSize
            )
         {
+            guard !Task.isCancelled else { return }
             image = cachedViewer.swiftUIImage
             hasViewerQuality = true
             return
         }
 
-        let previewOK = await loadPreview()
-        guard !Task.isCancelled else { return }
-        // Only upgrade after a successful preview — avoids racing full-quality on fast networks
-        // while the user is still scrolling past unloaded cells.
-        guard upgradesToViewer, previewOK else { return }
-
-        await loadViewerUpgrade()
-    }
-
-    @discardableResult
-    private func loadPreview() async -> Bool {
-        guard let previewURL else {
-            if image == nil { failed = true }
-            return false
-        }
-
-        if let cached = await RemoteImageLoaderBridge.cachedImage(
-            for: previewURL,
-            maxPixelSize: previewMaxPixelSize
-        ) {
-            if !hasViewerQuality {
-                image = cached.swiftUIImage
-            }
-            return true
-        }
-
-        RemoteImageLoaderBridge.boostPriority(for: previewURL, maxPixelSize: previewMaxPixelSize)
-        if let loaded = await RemoteImageLoaderBridge.load(
-            url: previewURL,
-            priority: .visible,
-            maxPixelSize: previewMaxPixelSize
-        ) {
-            if !hasViewerQuality {
-                image = loaded.swiftUIImage
-            }
-            return true
-        }
-
-        if image == nil {
-            failed = true
-        }
-        return false
-    }
-
-    private func loadViewerUpgrade() async {
-        guard let viewerURL else { return }
-        if viewerURL == previewURL {
-            return
-        }
-
-        if let cached = await RemoteImageLoaderBridge.cachedImage(
-            for: viewerURL,
-            maxPixelSize: feedFullMaxPixelSize
-        ) {
-            image = cached.swiftUIImage
-            hasViewerQuality = true
-            return
-        }
-
-        RemoteImageLoaderBridge.boostPriority(for: viewerURL, maxPixelSize: feedFullMaxPixelSize)
-        // Cancelling this task (cell scrolled off) cancels the upgrade when no other waiter remains.
-        if let loaded = await RemoteImageLoaderBridge.load(
-            url: viewerURL,
-            priority: .visible,
-            maxPixelSize: feedFullMaxPixelSize
-        ) {
+        if let previewURL,
+           let preview = await RemoteImageLoaderBridge.load(url: previewURL, maxPixelSize: previewMaxPixelSize) {
             guard !Task.isCancelled else { return }
+            image = preview.swiftUIImage
+            guard upgradesToViewer, viewerURL != previewURL else { return }
+        }
+
+        guard !Task.isCancelled else { return }
+        guard let viewerURL, viewerURL != previewURL else {
+            failed = image == nil
+            return
+        }
+
+        let pixelSize = upgradesToViewer ? feedFullMaxPixelSize : previewMaxPixelSize
+        let loaded = await RemoteImageLoaderBridge.load(url: viewerURL, maxPixelSize: pixelSize)
+        guard !Task.isCancelled else { return }
+        if let loaded {
             image = loaded.swiftUIImage
-            hasViewerQuality = true
+            hasViewerQuality = upgradesToViewer
+        } else {
+            failed = image == nil
         }
     }
 }

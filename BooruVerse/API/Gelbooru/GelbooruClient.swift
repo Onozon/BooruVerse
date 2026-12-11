@@ -154,6 +154,7 @@ nonisolated struct GelbooruClient: BooruBrowsing {
         var results: [BooruTag] = []
         let chunkSize = 100
         for chunkStart in stride(from: 0, to: missing.count, by: chunkSize) {
+            guard !Task.isCancelled else { break }
             let chunk = Array(missing[chunkStart..<min(chunkStart + chunkSize, missing.count)])
             let batch = await fetchTagChunk(chunk)
             results.append(contentsOf: batch)

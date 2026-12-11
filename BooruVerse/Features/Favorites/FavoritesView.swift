@@ -36,7 +36,6 @@ struct FavoritesView: View {
 #endif
         }
         .task {
-            model.loadTagCache()
             await model.bootstrapIfNeeded()
         }
         .onChange(of: settings.ratingFilter) { _, _ in

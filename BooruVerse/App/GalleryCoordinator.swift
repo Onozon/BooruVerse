@@ -15,7 +15,7 @@ final class GalleryCoordinator {
     }
 
     func open(model: BrowseViewModel, postID: String) {
-        guard model.posts.contains(where: { $0.globalID == postID }) else { return }
+        guard model.index(ofPostID: postID) != nil else { return }
         self.model = model
         posts = model.posts
         selectedPostID = postID

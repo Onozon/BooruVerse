@@ -57,6 +57,7 @@ struct MacGalleryPage: View {
         }
         .onChange(of: session.selectedPostID) { oldID, newID in
             if newID == post.globalID {
+                RemoteImageLoaderBridge.boostPriority(for: post.viewerURL, to: .high, maxPixelSize: nil)
                 if session.autoLoadFullQuality {
                     requestFullImage()
                 }
@@ -84,37 +85,28 @@ struct MacGalleryPage: View {
         }
 
         if let cached = await RemoteImageLoaderBridge.cachedImage(for: url, maxPixelSize: nil) {
+            guard !Task.isCancelled else { return }
             platformImage = cached
-            session.onImageLoaded?(post.globalID)
             if isActive, session.autoLoadFullQuality {
                 requestFullImage()
             }
             return
         }
-        if let preview = post.previewURL,
-           let cachedPreview = await RemoteImageLoaderBridge.cachedImage(
-            for: preview,
+        if let cachedPreview = await RemoteImageLoaderBridge.cachedImage(
+            for: post.previewURL,
             maxPixelSize: RemoteImageLoaderBridge.defaultThumbnailPixelSize
-           ) {
+        ) {
+            guard !Task.isCancelled else { return }
             platformImage = cachedPreview
-            session.onImageLoaded?(post.globalID)
-            if let full = await RemoteImageLoaderBridge.load(url: url, priority: loadPriority) {
-                // In-place upgrade via representable update — zoom is preserved there.
-                platformImage = full
-            }
-            if isActive, session.autoLoadFullQuality {
-                requestFullImage()
-            }
-            return
         }
 
-        guard let image = await RemoteImageLoaderBridge.load(url: url, priority: loadPriority) else {
+        let image = await RemoteImageLoaderBridge.load(url: url, priority: loadPriority)
+        guard !Task.isCancelled else { return }
+        if let image {
+            platformImage = image
+        } else {
             failed = platformImage == nil
-            return
         }
-
-        platformImage = image
-        session.onImageLoaded?(post.globalID)
         if isActive, session.autoLoadFullQuality {
             requestFullImage()
         }
@@ -145,7 +137,7 @@ struct MacGalleryPage: View {
 
             let image = await RemoteImageLoaderBridge.load(url: fileURL, priority: .high) { progress in
                 Task { @MainActor in
-                    guard isActive else { return }
+                    guard isActive, fullImageTask != nil else { return }
                     session.onFullImageProgress?(post.globalID, progress)
                 }
             }
